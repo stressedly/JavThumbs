@@ -1054,6 +1054,15 @@ class JavThumbsApp(tk.Tk):
             self._relayout_pending = False
             self._relayout()
 
+    def _img_pool_submit(self, fn):
+        pool = getattr(self, "_img_pool", None)
+        if pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+            pool = ThreadPoolExecutor(max_workers=3,
+                                      thread_name_prefix="img")
+            self._img_pool = pool
+        pool.submit(fn)
+
     def _prerender_photo(self, e):
         """Decode a card's cover off the UI thread (used while loading)."""
         img = e["img"]
@@ -1077,7 +1086,7 @@ class JavThumbsApp(tk.Tk):
                 return
             self._queue.put(("photo_ready", gen, path, rgba, zoom))
 
-        threading.Thread(target=work, daemon=True).start()
+        self._img_pool_submit(work)
 
     def _loading_cover(self, code, img):
         """Decode/resize on a worker thread so the UI never stalls."""
@@ -1088,26 +1097,29 @@ class JavThumbsApp(tk.Tk):
         gen = self._scan_gen
 
         def work():
+            def cover_fit(src, w, h):
+                s = max(w / src.width, h / src.height)
+                r = src.resize((max(1, int(src.width * s + 0.5)),
+                                max(1, int(src.height * s + 0.5))),
+                               Image.LANCZOS)
+                x = (r.width - w) // 2
+                y = (r.height - h) // 2
+                return r.crop((x, y, x + w, y + h))
+
             try:
                 im = Image.open(io.BytesIO(img))
-                im.draft("RGB", (1100, 1100))
+                im.draft("RGB", (1400, 1400))
                 im = im.convert("RGB")
-                sizes = {
-                    "L": (im, int(bw * 0.42), int(bh * 0.96)),
-                    "M": (im, int(bw * 0.28), int(bh * 0.72)),
-                    "S": (im, int(bw * 0.20), int(bh * 0.55)),
+                rendered = {
+                    "L": cover_fit(im, int(bw * 0.40), int(bh * 0.92)),
+                    "M": cover_fit(im, int(bw * 0.27), int(bh * 0.66)),
+                    "S": cover_fit(im, int(bw * 0.19), int(bh * 0.50)),
                 }
-                rendered = {}
-                for key, (src_im, mw, mh) in sizes.items():
-                    s = min(mw / src_im.width, mh / src_im.height)
-                    rendered[key] = src_im.resize(
-                        (max(1, int(src_im.width * s)),
-                         max(1, int(src_im.height * s))), Image.LANCZOS)
             except Exception:
                 return
             self._queue.put(("flow_ready", gen, code, rendered))
 
-        threading.Thread(target=work, daemon=True).start()
+        self._img_pool_submit(work)
 
     def _flow_add(self, code, rendered):
         """Main-thread part: wrap rendered PIL images and start the slide."""
@@ -1310,9 +1322,12 @@ class JavThumbsApp(tk.Tk):
             self._by_path[path] = e
             added = True
             if e["code"]:
-                threading.Thread(target=self._ghost_fetch,
-                                 args=(self._scan_gen, e["code"], path),
-                                 daemon=True).start()
+                if getattr(self, "_ghost_pool", None) is None:
+                    from concurrent.futures import ThreadPoolExecutor
+                    self._ghost_pool = ThreadPoolExecutor(
+                        max_workers=3, thread_name_prefix="ghost")
+                self._ghost_pool.submit(self._ghost_fetch,
+                                        self._scan_gen, e["code"], path)
         if added or self.completed_var.get():
             self._apply_filter()
 
@@ -1454,7 +1469,7 @@ class JavThumbsApp(tk.Tk):
     # ---------- queue / UI updates ----------
     def _drain_queue(self):
         try:
-            while True:
+            for _ in range(40):
                 msg = self._queue.get_nowait()
                 if msg[1] != self._scan_gen:
                     continue  # stale scan
@@ -1815,10 +1830,11 @@ class JavThumbsApp(tk.Tk):
         try:
             self._stop_video_preview()
             shown = set()
+            to_build = []
             for i, e in enumerate(self.filtered):
                 r, c = divmod(i, cols)
                 if e.get("tile") is None:
-                    self._build_tile(e, r, c)
+                    to_build.append((e, r, c))
                 else:
                     e["tile"].grid(row=r, column=c)
                 shown.add(id(e))
@@ -1828,6 +1844,20 @@ class JavThumbsApp(tk.Tk):
             self._cols = cols
         finally:
             self._building = False
+        # build new cards in chunks so big scans don't freeze the UI
+        self._build_gen = getattr(self, "_build_gen", 0) + 1
+        gen = self._build_gen
+
+        def chunk(items):
+            if gen != self._build_gen:
+                return  # a newer layout superseded this one
+            for e, r, c in items[:12]:
+                if e.get("tile") is None:
+                    self._build_tile(e, r, c)
+            if len(items) > 12:
+                self.after(1, lambda: chunk(items[12:]))
+
+        chunk(to_build)
 
     def _build_tile(self, e, row, col):
         cv = tk.Canvas(self.grid_frame, width=self.card_w,
