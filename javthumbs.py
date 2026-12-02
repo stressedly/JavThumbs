@@ -415,27 +415,30 @@ def fetch_all(code: str, progress=None, source="Auto", stage=None):
     `stage` is an optional callback receiving short status strings so the
     UI can show which part of the request pipeline is running.
     """
-    def note(text):
+    def note(text, url=None):
         if stage:
-            stage(text)
+            stage(text, url)
 
     movie_url = cover_url = None
     img = None
     for attempt in range(2):
-        note("searching JavDB…" if attempt == 0 else "retrying search…")
+        note("searching JavDB…" if attempt == 0 else "retrying search…",
+             f"https://javdb.com/search?q={code}")
         search = _search_direct(code)
         if not search:
-            note("JavDB rate-limited — searching via proxy…")
+            note("JavDB rate-limited — searching via proxy…",
+                 f"https://r.jina.ai/https://javdb.com/search?q={code}")
             search = _search_proxy(code)
         if search:
             movie_url, cover_url = search
             break
         time.sleep(2)
     if cover_url:
-        note("downloading cover…")
+        note("downloading cover…", cover_url)
         img = _get_cover_image(cover_url, progress)
     if img is None:
-        note("trying JavBus for cover…")
+        note("trying JavBus for cover…",
+             f"https://www.javbus.com/search/{code}")
         img = _fetch_javbus_cover(code)
 
     def javdb_meta():
@@ -455,8 +458,15 @@ def fetch_all(code: str, progress=None, source="Auto", stage=None):
                             if s != source and s != "Auto"]
     title, tags, title_en = None, [], None
     alt_cover = None
+    meta_urls = {
+        "JavDB": movie_url,
+        "FC2 Official": ("https://adult.contents.fc2.com/article/"
+                         + (code.upper().replace("FC2-PPV-", "") + "/"
+                            if code.upper().startswith("FC2-PPV") else "")),
+        "JavGG": f"https://javgg.net/jav/{code.lower()}/",
+    }
     for name in chain:
-        note(f"fetching title & tags from {name}…")
+        note(f"fetching title & tags from {name}…", meta_urls.get(name))
         try:
             m = getters[name]()
         except Exception:
@@ -479,7 +489,7 @@ def fetch_all(code: str, progress=None, source="Auto", stage=None):
         title = title_en
         title_en = None
     if img is None and alt_cover:
-        note("downloading cover (FC2)…")
+        note("downloading cover (FC2)…", alt_cover)
         img = _get_cover_image(alt_cover, progress)
     meta = None
     if title or tags:
@@ -979,9 +989,15 @@ class JavThumbsApp(tk.Tk):
         code_label = tk.Label(inner, text="Fetching covers…", bg=BG, fg=FG,
                               font=("sans-serif", 15, "bold"))
         code_label.pack(pady=(16, 6))
-        stats_label = tk.Label(inner, text="", bg=BG, fg=FG_DIM,
+        stats_label = tk.Label(inner, text="", bg=BG, fg=FG,
                                font=("monospace", 11))
         stats_label.pack()
+        stage_label = tk.Label(inner, text="", bg=BG, fg=FG_DIM,
+                               font=("sans-serif", 10))
+        stage_label.pack(pady=(2, 0))
+        url_label = tk.Label(inner, text="", bg=BG, fg="#5a5a70",
+                             font=("monospace", 8))
+        url_label.pack()
         bar = ttk.Progressbar(inner, length=520, mode="determinate")
         bar.pack(pady=(14, 0))
         spin_cv = tk.Canvas(inner, width=44, height=44, bg=BG,
@@ -993,7 +1009,8 @@ class JavThumbsApp(tk.Tk):
         skip = self._flat_button(inner, "✕  Skip", self._dismiss_loading)
         skip.pack(pady=(14, 0))
         self._loading = {"frame": f, "flow": flow, "code": code_label,
-                         "stats": stats_label, "bar": bar,
+                         "stats": stats_label, "stage": stage_label,
+                         "url": url_label, "bar": bar,
                          "box": (box_w, box_h), "items": [],
                          "spin_cv": spin_cv, "spin_arc": spin_arc,
                          "spin_angle": 0, "spin_job": None,
@@ -1029,31 +1046,49 @@ class JavThumbsApp(tk.Tk):
                 pass
             self._loading = None
 
-    @staticmethod
-    def _fit_photo(im, max_w, max_h):
-        s = min(max_w / im.width, max_h / im.height)
-        out = im.resize((max(1, int(im.width * s)),
-                         max(1, int(im.height * s))), Image.LANCZOS)
-        return ImageTk.PhotoImage(out)
-
     def _loading_cover(self, code, img):
+        """Decode/resize on a worker thread so the UI never stalls."""
         ld = self._loading
         if ld is None or not img:
             return
+        bw, bh = ld["box"]
+        gen = self._scan_gen
+
+        def work():
+            try:
+                im = Image.open(io.BytesIO(img))
+                im.draft("RGB", (1100, 1100))
+                im = im.convert("RGB")
+                sizes = {
+                    "L": (im, int(bw * 0.42), int(bh * 0.96)),
+                    "M": (im, int(bw * 0.28), int(bh * 0.72)),
+                    "S": (im, int(bw * 0.20), int(bh * 0.55)),
+                }
+                rendered = {}
+                for key, (src_im, mw, mh) in sizes.items():
+                    s = min(mw / src_im.width, mh / src_im.height)
+                    rendered[key] = src_im.resize(
+                        (max(1, int(src_im.width * s)),
+                         max(1, int(src_im.height * s))), Image.LANCZOS)
+            except Exception:
+                return
+            self._queue.put(("flow_ready", gen, code, rendered))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _flow_add(self, code, rendered):
+        """Main-thread part: wrap rendered PIL images and start the slide."""
+        ld = self._loading
+        if ld is None:
+            return
         try:
-            im = Image.open(io.BytesIO(img))
-            im.draft("RGB", (1100, 1100))
-            im = im.convert("RGB")
+            sizes = {k: ImageTk.PhotoImage(v) for k, v in rendered.items()}
         except Exception:
             return
         bw, bh = ld["box"]
-        sizes = {"L": self._fit_photo(im, int(bw * 0.42), int(bh * 0.96)),
-                 "M": self._fit_photo(im, int(bw * 0.28), int(bh * 0.72)),
-                 "S": self._fit_photo(im, int(bw * 0.20), int(bh * 0.55))}
         flow = ld["flow"]
         # new cover enters from the right edge
-        item = flow.create_image(bw + 250, bh // 2,
-                                 image=sizes["M"])
+        item = flow.create_image(bw + 250, bh // 2, image=sizes["M"])
         ld["items"].append({"item": item, "x": float(bw + 250),
                             "tx": 0.0, "photos": sizes})
         del ld["items"][:-5]
@@ -1123,7 +1158,7 @@ class JavThumbsApp(tk.Tk):
         mb = (f"{done_b / 1e6:.2f}MB/{total_b / 1e6:.2f}MB" if total_b
               else f"{done_b / 1e6:.2f}MB")
         self._loading["stats"].configure(
-            text=f"{code}  {mb}{pct}   {speed}")
+            text=f"{code}  {mb}{pct}   {speed}".rstrip())
 
     # ---------- scanning ----------
     def choose_folder(self):
@@ -1177,8 +1212,8 @@ class JavThumbsApp(tk.Tk):
                 def cb(done_bytes, total_bytes):
                     self._queue.put(("dl", gen, code, done_bytes, total_bytes))
 
-                def st(text):
-                    self._queue.put(("stage", gen, code, text))
+                def st(text, url=None):
+                    self._queue.put(("stage", gen, code, text, url))
 
                 new_meta, new_img = fetch_all(code, cb,
                                               self._source_snapshot, st)
@@ -1422,13 +1457,17 @@ class JavThumbsApp(tk.Tk):
                             self._request_translation(entry)
                     if self.filter_var.get().strip():
                         self._apply_filter()  # meta may affect matching
+                elif kind == "flow_ready":
+                    self._flow_add(msg[2], msg[3])
                 elif kind == "stage":
-                    _, _, code, text = msg
+                    _, _, code, text, url = msg
                     if self._loading is not None:
-                        speed = self.speed_var.get()
-                        self._loading["stats"].configure(
-                            text=f"{code} — {text}"
-                                 + (f"   {speed}" if speed else ""))
+                        self._loading["stage"].configure(
+                            text=f"{code} — {text}")
+                        if url:
+                            self._loading["url"].configure(
+                                text=url if len(url) <= 95
+                                else url[:92] + "…")
                 elif kind == "dl":
                     _, _, code, done_b, total_b = msg
                     for e in self.entries:
