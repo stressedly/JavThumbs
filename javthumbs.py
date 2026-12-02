@@ -882,21 +882,50 @@ class JavThumbsApp(tk.Tk):
         f = tk.Frame(self.canvas, bg=BG)
         f.place(x=0, y=0, relwidth=1, relheight=1)
         inner = tk.Frame(f, bg=BG)
-        inner.place(relx=0.5, rely=0.45, anchor="center")
-        img_label = tk.Label(inner, bg=BG)
-        img_label.pack()
+        inner.place(relx=0.5, rely=0.5, anchor="center")
+        # fixed-size stage so the layout never shifts between covers
+        cw = max(self.canvas.winfo_width(), 700)
+        ch = max(self.canvas.winfo_height(), 500)
+        box_w, box_h = int(cw * 0.55), int(ch * 0.58)
+        stage = tk.Frame(inner, bg="#101016", width=box_w, height=box_h)
+        stage.pack_propagate(False)
+        stage.pack()
+        img_label = tk.Label(stage, bg="#101016")
+        img_label.place(relx=0.5, rely=0.5, anchor="center")
         code_label = tk.Label(inner, text="Fetching covers…", bg=BG, fg=FG,
-                              font=("sans-serif", 13, "bold"))
-        code_label.pack(pady=(14, 4))
+                              font=("sans-serif", 15, "bold"))
+        code_label.pack(pady=(16, 6))
         stats_label = tk.Label(inner, text="", bg=BG, fg=FG_DIM,
-                               font=("monospace", 10))
+                               font=("monospace", 11))
         stats_label.pack()
-        bar = ttk.Progressbar(inner, length=380, mode="determinate")
-        bar.pack(pady=(12, 0))
+        bar = ttk.Progressbar(inner, length=520, mode="determinate")
+        bar.pack(pady=(14, 0))
+        spin_cv = tk.Canvas(inner, width=44, height=44, bg=BG,
+                            highlightthickness=0)
+        spin_cv.pack(pady=(16, 0))
+        spin_arc = spin_cv.create_arc(6, 6, 38, 38, start=0, extent=110,
+                                      style="arc", outline="#ffffff",
+                                      width=4)
         skip = self._flat_button(inner, "✕  Skip", self._dismiss_loading)
-        skip.pack(pady=(16, 0))
+        skip.pack(pady=(14, 0))
         self._loading = {"frame": f, "img": img_label, "code": code_label,
-                         "stats": stats_label, "bar": bar, "photo": None}
+                         "stats": stats_label, "bar": bar, "photo": None,
+                         "box": (box_w, box_h),
+                         "spin_cv": spin_cv, "spin_arc": spin_arc,
+                         "spin_angle": 0, "spin_job": None}
+        self._spin_step()
+
+    def _spin_step(self):
+        ld = self._loading
+        if ld is None:
+            return
+        ld["spin_angle"] = (ld["spin_angle"] + 14) % 360
+        try:
+            ld["spin_cv"].itemconfigure(ld["spin_arc"],
+                                        start=ld["spin_angle"])
+        except tk.TclError:
+            return
+        ld["spin_job"] = self.after(28, self._spin_step)
 
     def _dismiss_loading(self):
         self._loading_skip = True
@@ -904,6 +933,11 @@ class JavThumbsApp(tk.Tk):
 
     def _hide_loading(self):
         if self._loading is not None:
+            if self._loading.get("spin_job") is not None:
+                try:
+                    self.after_cancel(self._loading["spin_job"])
+                except tk.TclError:
+                    pass
             try:
                 self._loading["frame"].destroy()
             except tk.TclError:
@@ -915,7 +949,14 @@ class JavThumbsApp(tk.Tk):
             return
         try:
             im = Image.open(io.BytesIO(img)).convert("RGB")
-            im.thumbnail((280, 380))
+            bw, bh = self._loading["box"]
+            # cover-style: scale to fill the fixed stage, crop overflow
+            s = max(bw / im.width, bh / im.height)
+            im = im.resize((int(im.width * s + 0.5), int(im.height * s + 0.5)),
+                           Image.LANCZOS)
+            x = (im.width - bw) // 2
+            y = (im.height - bh) // 2
+            im = im.crop((x, y, x + bw, y + bh))
             photo = ImageTk.PhotoImage(im)
             self._loading["photo"] = photo
             self._loading["img"].configure(image=photo)
