@@ -216,19 +216,25 @@ def _get(url, extra_headers=None, **kw):
     return requests.get(url, headers=headers, timeout=(5, 20), **kw)
 
 
+# Paste a free Jina API key (https://jina.ai) here to make the proxy
+# route reliable; cache/settings.json "jina_api_key" overrides it.
+DEFAULT_JINA_API_KEY = ""
+
+
 def _jina_get(url, timeout=(5, 40)):
     """Fetch via the r.jina.ai reader proxy.
 
-    Uses the optional "jina_api_key" from cache/settings.json — anonymous
-    access is heavily rate-limited, a free key makes this route reliable.
+    Anonymous access is blocked on some networks; a free API key makes
+    this route reliable.
     """
-    headers = {}
+    key = None
     try:
         key = load_settings().get("jina_api_key")
     except Exception:
-        key = None
-    if key:
-        headers["Authorization"] = f"Bearer {key}"
+        pass
+    if not key:
+        key = DEFAULT_JINA_API_KEY
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
     return requests.get(f"https://r.jina.ai/{url}", headers=headers,
                         timeout=timeout)
 
@@ -289,7 +295,10 @@ def _search_javdb(code, note=None):
     def via_jina():
         r = _jina_get(f"https://javdb.com/search?q={code}&f=all")
         if r.status_code in (401, 403):
-            _route_fail("javdb-jina", 600)  # needs an API key
+            _route_fail("javdb-jina", 600)
+            if "AuthenticationRequired" in r.text:
+                say("proxy blocked for this network — needs a free "
+                    "jina_api_key (see README)")
             return "fail"
         if r.status_code == 429:
             _route_fail("javdb-jina", 60)
@@ -826,6 +835,8 @@ class JavThumbsApp(tk.Tk):
         self._preview_widgets = None
         self._preview_entry = None
         self._dl_rates = {}       # code -> (bytes/sec, timestamp)
+        self._dl_latest = {}      # code -> cumulative bytes this scan
+        self._dl_current = None   # (code, done, total) of the active file
         self._relayout_pending = False
         self._loading = None      # loading-screen widgets dict
         self._loading_skip = False
@@ -1071,8 +1082,9 @@ class JavThumbsApp(tk.Tk):
                          "box": (box_w, box_h), "items": [],
                          "spin_cv": spin_cv, "spin_arc": spin_arc,
                          "spin_angle": 0, "spin_job": None,
-                         "flow_job": None}
+                         "flow_job": None, "tick_job": None}
         self._spin_step()
+        self._loading_tick()
 
     def _spin_step(self):
         ld = self._loading
@@ -1092,11 +1104,12 @@ class JavThumbsApp(tk.Tk):
 
     def _hide_loading(self):
         if self._loading is not None:
-            if self._loading.get("spin_job") is not None:
-                try:
-                    self.after_cancel(self._loading["spin_job"])
-                except tk.TclError:
-                    pass
+            for job_key in ("spin_job", "tick_job"):
+                if self._loading.get(job_key) is not None:
+                    try:
+                        self.after_cancel(self._loading[job_key])
+                    except tk.TclError:
+                        pass
             try:
                 self._loading["frame"].destroy()
             except tk.TclError:
@@ -1248,14 +1261,35 @@ class JavThumbsApp(tk.Tk):
         if moving:
             ld["flow_job"] = self.after(16, self._flow_step)
 
-    def _loading_stats(self, speed, code, done_b, total_b):
-        if self._loading is None:
+    @staticmethod
+    def _fmt_bytes(n):
+        if n >= 1e9:
+            return f"{n / 1e9:.2f} GB"
+        if n >= 1e6:
+            return f"{n / 1e6:.1f} MB"
+        return f"{n / 1e3:.0f} KB"
+
+    def _loading_tick(self):
+        """Keep the stats line (total bytes + speed) always up to date."""
+        ld = self._loading
+        if ld is None:
             return
-        pct = f" — {done_b * 100 // total_b}%" if total_b else ""
-        mb = (f"{done_b / 1e6:.2f}MB/{total_b / 1e6:.2f}MB" if total_b
-              else f"{done_b / 1e6:.2f}MB")
-        self._loading["stats"].configure(
-            text=f"{code}  {mb}{pct}   {speed}".rstrip())
+        now = time.time()
+        total = sum(self._dl_latest.values())
+        rate = sum(r for r, ts in self._dl_rates.values() if now - ts < 2.5)
+        speed = (f"{rate / 1e6:.1f} MB/s" if rate >= 1e6
+                 else f"{rate / 1e3:.0f} KB/s")
+        text = f"↓ {self._fmt_bytes(total)} total   {speed}"
+        cur = self._dl_current
+        if cur is not None and rate > 0:
+            code, done_b, total_b = cur
+            pct = f" — {done_b * 100 // total_b}%" if total_b else ""
+            text += f"   |   {code} {self._fmt_bytes(done_b)}{pct}"
+        try:
+            ld["stats"].configure(text=text)
+        except tk.TclError:
+            return
+        ld["tick_job"] = self.after(400, self._loading_tick)
 
     # ---------- scanning ----------
     def choose_folder(self):
@@ -1560,6 +1594,8 @@ class JavThumbsApp(tk.Tk):
                     self.status_var.set(
                         f"Found {len(vids)} videos — fetching covers…")
                     self._dl_rates.clear()
+                    self._dl_latest.clear()
+                    self._dl_current = None
                     self.speed_var.set("")
                 elif kind == "cover":
                     _, _, code, path, meta, img = msg
@@ -1606,6 +1642,8 @@ class JavThumbsApp(tk.Tk):
                         if e["code"] == code and e.get("tile") is not None:
                             self._show_dl_progress(e, done_b, total_b)
                     now = time.time()
+                    self._dl_latest[code] = done_b
+                    self._dl_current = (code, done_b, total_b)
                     if rate > 0:
                         self._dl_rates[code] = (rate, now)
                     total_rate = sum(r for r, ts in self._dl_rates.values()
@@ -1616,7 +1654,6 @@ class JavThumbsApp(tk.Tk):
                                  if total_rate >= 1e6
                                  else f"{total_rate / 1e3:.0f} KB/s")
                     self.speed_var.set(speed)
-                    self._loading_stats(speed, code, done_b, total_b)
                 elif kind == "translated":
                     _, _, path, text, tags_en = msg
                     e = self._by_path.get(path)
