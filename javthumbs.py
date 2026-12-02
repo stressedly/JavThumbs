@@ -699,6 +699,8 @@ class JavThumbsApp(tk.Tk):
         self._dl_samples = []     # (time, total bytes) for speed calc
         self._loading = None      # loading-screen widgets dict
         self._loading_skip = False
+        self._detail = None       # detail-modal overlay
+        self._detail_job = None
         try:
             self.zoom = min(2.0, max(0.5,
                                      float(load_settings().get("zoom", 1.0))))
@@ -1647,7 +1649,9 @@ class JavThumbsApp(tk.Tk):
                  spin=(spin_bg, spin_arc, spin_txt))
 
         for w in (cv, txt, code_label, title_label, tags_cv):
-            w.bind("<Double-Button-1>", lambda ev, p=e["path"]: self.play(p))
+            w.bind("<Button-1>", lambda ev, e=e: self._schedule_detail(e))
+            w.bind("<Double-Button-1>", lambda ev, p=e["path"]:
+                   self._play_from_card(p))
             w.bind("<Button-3>", lambda ev, p=e["path"]: self.play(p))
             w.bind("<Enter>", lambda ev, e=e: self._hover(e, True))
             w.bind("<Leave>", lambda ev, e=e: self._hover(e, False))
@@ -1925,18 +1929,13 @@ class JavThumbsApp(tk.Tk):
         except tk.TclError:
             pass
 
-    def _layout_chips(self, e):
-        cv = e.get("tags_cv")
-        if cv is None:
-            return
+    def _draw_chips(self, cv, tags, max_w, on_click=None):
         cv.delete("all")
-        tags = display_tags(self, e)
         if not tags:
             cv.configure(height=0)
             return
         f = self._chip_font
         chip_h, gap = 18, 5
-        max_w = self.card_w - 24
         x = y = 0
         for t in tags:
             w = f.measure(t) + 16
@@ -1947,10 +1946,11 @@ class JavThumbsApp(tk.Tk):
             rect = self._rounded_rect(cv, x, y, x + w, y + chip_h, 9,
                                       fill="#262640", outline="",
                                       tags=chip_tag)
-            txt_id = cv.create_text(x + w / 2, y + chip_h / 2, text=t,
-                                    fill=ACCENT, font=f, tags=chip_tag)
-            cv.tag_bind(chip_tag, "<Button-1>",
-                        lambda ev, t=t: self._filter_single_tag(t))
+            cv.create_text(x + w / 2, y + chip_h / 2, text=t,
+                           fill=ACCENT, font=f, tags=chip_tag)
+            if on_click:
+                cv.tag_bind(chip_tag, "<Button-1>",
+                            lambda ev, t=t: on_click(t))
             cv.tag_bind(chip_tag, "<Enter>",
                         lambda ev, r=rect: cv.itemconfigure(
                             r, fill="#3a3a5c"))
@@ -1959,6 +1959,13 @@ class JavThumbsApp(tk.Tk):
                             r, fill="#262640"))
             x += w + gap
         cv.configure(height=y + chip_h)
+
+    def _layout_chips(self, e):
+        cv = e.get("tags_cv")
+        if cv is None:
+            return
+        self._draw_chips(cv, display_tags(self, e), self.card_w - 24,
+                         self._filter_single_tag)
 
     def _filter_single_tag(self, tag):
         self.selected_tags = {tag}
@@ -2035,6 +2042,156 @@ class JavThumbsApp(tk.Tk):
                 self._render_cover(e)
                 self._render_meta(e)
                 break
+
+    # ---------- detail modal ----------
+    def _schedule_detail(self, e):
+        self._cancel_detail_job()
+        self._detail_job = self.after(260, lambda: self._open_detail(e))
+
+    def _cancel_detail_job(self):
+        if self._detail_job is not None:
+            try:
+                self.after_cancel(self._detail_job)
+            except tk.TclError:
+                pass
+            self._detail_job = None
+
+    def _play_from_card(self, path):
+        self._cancel_detail_job()
+        self.play(path)
+
+    def _close_detail(self):
+        if self._detail is not None:
+            try:
+                self._detail.destroy()
+            except tk.TclError:
+                pass
+            self._detail = None
+
+    @staticmethod
+    def _fmt_size(n):
+        if n >= 1e9:
+            return f"{n / 1e9:.2f} GB"
+        if n >= 1e6:
+            return f"{n / 1e6:.1f} MB"
+        return f"{n / 1e3:.0f} KB"
+
+    def _open_detail(self, e):
+        self._detail_job = None
+        self._close_detail()
+        self._stop_video_preview()
+        ov = tk.Frame(self, bg="#050508")
+        ov.place(x=0, y=0, relwidth=1, relheight=1)
+        self._detail = ov
+
+        # darkened snapshot of the window behind the modal
+        bg_label = tk.Label(ov, bg="#050508", bd=0)
+        bg_label.place(x=0, y=0, relwidth=1, relheight=1)
+        try:
+            from PIL import ImageGrab, ImageEnhance
+            x0, y0 = self.winfo_rootx(), self.winfo_rooty()
+            shot = ImageGrab.grab(bbox=(x0, y0, x0 + self.winfo_width(),
+                                        y0 + self.winfo_height()))
+            shot = ImageEnhance.Brightness(shot).enhance(0.22)
+            photo = ImageTk.PhotoImage(shot)
+            ov._bg_ref = photo
+            bg_label.configure(image=photo)
+        except Exception:
+            pass
+        bg_label.bind("<Button-1>", lambda ev: self._close_detail())
+
+        card = tk.Frame(ov, bg=BG_CARD, highlightthickness=1,
+                        highlightbackground=ACCENT)
+        card.place(relx=0.5, rely=0.5, anchor="center")
+
+        # huge cover
+        cover_holder = tk.Frame(card, bg=BG_CARD)
+        cover_holder.pack(side=tk.LEFT, padx=16, pady=16)
+        if e.get("img"):
+            try:
+                im = Image.open(io.BytesIO(e["img"])).convert("RGB")
+                im.thumbnail((460, 640))
+                photo = ImageTk.PhotoImage(im)
+                ov._cover_ref = photo
+                tk.Label(cover_holder, image=photo, bg=BG_CARD,
+                         bd=0).pack()
+            except Exception:
+                pass
+        else:
+            tk.Label(cover_holder, text="no cover", bg="#20202a", fg=FG_DIM,
+                     width=40, height=18).pack()
+
+        info = tk.Frame(card, bg=BG_CARD)
+        info.pack(side=tk.LEFT, fill=tk.BOTH, expand=True,
+                  padx=(0, 16), pady=16)
+        meta = e.get("meta") or {}
+        tk.Label(info, text=e["code"] or e["path"].stem, bg=BG_CARD, fg=FG,
+                 font=("sans-serif", 16, "bold"), anchor="w"
+                 ).pack(fill=tk.X)
+        title = meta.get("title") or ""
+        if title:
+            tk.Label(info, text=title, bg=BG_CARD, fg=FG_DIM,
+                     font=("sans-serif", 10), wraplength=400,
+                     justify="left", anchor="nw").pack(fill=tk.X, pady=(6, 0))
+        en = meta.get("title_en")
+        if en:
+            tk.Label(info, text=en, bg=BG_CARD, fg=FG,
+                     font=("sans-serif", 10, "italic"), wraplength=400,
+                     justify="left", anchor="nw").pack(fill=tk.X, pady=(4, 0))
+
+        chips_cv = tk.Canvas(info, bg=BG_CARD, highlightthickness=0, bd=0)
+        chips_cv.pack(fill=tk.X, pady=(10, 0))
+
+        def chip_filter(t):
+            self._close_detail()
+            self._filter_single_tag(t)
+
+        self._draw_chips(chips_cv, display_tags(self, e), 400, chip_filter)
+
+        # file info
+        rows = []
+        parts = e.get("parts") or [e["path"]]
+        try:
+            size = sum(p.stat().st_size for p in parts if p.is_file())
+        except OSError:
+            size = 0
+        rows.append(("Path", str(e["path"])))
+        if size:
+            rows.append(("Size", self._fmt_size(size)))
+        if len(parts) > 1:
+            rows.append(("Parts", str(len(parts))))
+        if e.get("qb") is not None:
+            rows.append(("Download", f"{e['qb'] * 100:.0f}%"))
+        if e.get("ghost"):
+            rows.append(("Status", "not in scanned folder (torrent)"))
+        for k, v in rows:
+            row = tk.Frame(info, bg=BG_CARD)
+            row.pack(fill=tk.X, pady=(6, 0))
+            tk.Label(row, text=k, bg=BG_CARD, fg=FG_DIM, width=9,
+                     font=("sans-serif", 9), anchor="nw").pack(side=tk.LEFT)
+            tk.Label(row, text=v, bg=BG_CARD, fg=FG,
+                     font=("sans-serif", 9), wraplength=330,
+                     justify="left", anchor="nw").pack(side=tk.LEFT,
+                                                       fill=tk.X)
+
+        btns = tk.Frame(info, bg=BG_CARD)
+        btns.pack(fill=tk.X, pady=(14, 0))
+        play_b = self._flat_button(btns, "▶  Play",
+                                   lambda p=e["path"]: (self._close_detail(),
+                                                        self.play(p)))
+        play_b.pack(side=tk.LEFT)
+        open_b = self._flat_button(btns, "Open Folder",
+                                   lambda p=e["path"]: subprocess.Popen(
+                                       ["xdg-open", str(p.parent)],
+                                       stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL))
+        open_b.pack(side=tk.LEFT, padx=8)
+        close_b = self._flat_button(btns, "✕  Close", self._close_detail)
+        close_b.pack(side=tk.LEFT)
+
+        ov.configure(takefocus=1)
+        ov.focus_set()
+        ov.bind("<Escape>", lambda ev: self._close_detail())
 
     # ---------- playback ----------
     def play(self, path: Path):
