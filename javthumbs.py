@@ -414,16 +414,20 @@ def _meta_javgg(code):
 META_SOURCES = ["Auto", "JavDB", "FC2 Official", "JavGG"]
 
 
-def fetch_all(code: str, progress=None, source="Auto", stage=None):
+def fetch_all(code: str, progress=None, source="Auto", stage=None,
+              need_cover=True, need_meta=True):
     """Fetch (meta_dict_or_None, cover_bytes_or_None) for a JAV code.
 
     `stage` is an optional callback receiving short status strings so the
     UI can show which part of the request pipeline is running.
+    `need_cover` / `need_meta` skip work already satisfied by the cache.
     """
     def note(text, url=None):
         if stage:
             stage(text, url)
 
+    if not need_cover and not need_meta:
+        return None, None
     movie_url = cover_url = None
     img = None
     for attempt in range(2):
@@ -438,13 +442,15 @@ def fetch_all(code: str, progress=None, source="Auto", stage=None):
             movie_url, cover_url = search
             break
         time.sleep(2)
-    if cover_url:
+    if need_cover and cover_url:
         note("downloading cover…", cover_url)
         img = _get_cover_image(cover_url, progress)
-    if img is None:
+    if need_cover and img is None:
         note("trying JavBus for cover…",
              f"https://www.javbus.com/search/{code}")
         img = _fetch_javbus_cover(code)
+    if not need_meta:
+        return None, img
 
     def javdb_meta():
         if not movie_url:
@@ -493,7 +499,7 @@ def fetch_all(code: str, progress=None, source="Auto", stage=None):
     if not title:
         title = title_en
         title_en = None
-    if img is None and alt_cover:
+    if need_cover and img is None and alt_cover:
         note("downloading cover (FC2)…", alt_cover)
         img = _get_cover_image(alt_cover, progress)
     meta = None
@@ -1261,10 +1267,22 @@ class JavThumbsApp(tk.Tk):
                 def st(text, url=None):
                     self._queue.put(("stage", gen, code, text, url))
 
-                new_meta, new_img = fetch_all(code, cb,
-                                              self._source_snapshot, st)
-                if new_meta and meta is None:
-                    meta = new_meta
+                new_meta, new_img = fetch_all(
+                    code, cb, self._source_snapshot, st,
+                    need_cover=img is None, need_meta=meta is None)
+                if new_meta:
+                    if meta is None:
+                        meta = new_meta
+                    else:  # merge into partial cached meta
+                        merged = dict(meta)
+                        if not clean_tags(merged.get("tags")):
+                            merged["tags"] = new_meta.get("tags") or []
+                        if not merged.get("title"):
+                            merged["title"] = new_meta.get("title")
+                        if not merged.get("title_en"):
+                            merged["title_en"] = new_meta.get("title_en")
+                        if merged != meta:
+                            meta = merged
                     save_cached_meta(code, meta)
                 if new_img and img is None:
                     img = new_img
@@ -1335,7 +1353,9 @@ class JavThumbsApp(tk.Tk):
         meta = load_cached_meta(code)
         img = load_cached_cover(code)
         if meta is None or img is None:
-            new_meta, new_img = fetch_all(code, source=self._source_snapshot)
+            new_meta, new_img = fetch_all(
+                code, source=self._source_snapshot,
+                need_cover=img is None, need_meta=meta is None)
             if new_meta and meta is None:
                 meta = new_meta
                 save_cached_meta(code, meta)
