@@ -213,7 +213,7 @@ def _get(url, extra_headers=None, **kw):
 
 
 def _get_cover_image(url: str, progress=None) -> bytes | None:
-    """Download a cover, reporting (bytes_done, bytes_total) via progress."""
+    """Download a cover, reporting (done, total, bytes_per_sec)."""
     try:
         r = _get(url, extra_headers={"Referer": "https://javdb.com/"},
                  stream=True)
@@ -221,11 +221,16 @@ def _get_cover_image(url: str, progress=None) -> bytes | None:
             return None
         total = int(r.headers.get("Content-Length") or 0)
         chunks, done = [], 0
+        t0, b0, rate = time.time(), 0, 0.0
         for chunk in r.iter_content(16384):
             chunks.append(chunk)
             done += len(chunk)
             if progress:
-                progress(done, total)
+                now = time.time()
+                if now - t0 >= 0.5:
+                    rate = (done - b0) / (now - t0)
+                    t0, b0 = now, done
+                progress(done, total, rate)
         data = b"".join(chunks)
         return data or None
     except Exception:
@@ -768,8 +773,8 @@ class JavThumbsApp(tk.Tk):
         self._fit_scheduled = False
         self._preview_widgets = None
         self._preview_entry = None
-        self._dl_latest = {}      # code -> bytes downloaded so far
-        self._dl_samples = []     # (time, total bytes) for speed calc
+        self._dl_rates = {}       # code -> (bytes/sec, timestamp)
+        self._relayout_pending = False
         self._loading = None      # loading-screen widgets dict
         self._loading_skip = False
         self._detail = None       # detail-modal overlay
@@ -1045,6 +1050,34 @@ class JavThumbsApp(tk.Tk):
             except tk.TclError:
                 pass
             self._loading = None
+        if self._relayout_pending:
+            self._relayout_pending = False
+            self._relayout()
+
+    def _prerender_photo(self, e):
+        """Decode a card's cover off the UI thread (used while loading)."""
+        img = e["img"]
+        w, h = self.card_w, self.card_img_h
+        zoom = self.zoom
+        path = e["path"]
+        gen = self._scan_gen
+
+        def work():
+            try:
+                im = Image.open(io.BytesIO(img))
+                im.draft("RGB", (w * 2, h * 2))
+                im = im.convert("RGB")
+                im.thumbnail((w, h))
+                frame = Image.new("RGB", (w, h), (31, 31, 40))
+                frame.paste(im, ((w - im.width) // 2,
+                                 (h - im.height) // 2))
+                rgba = frame.convert("RGBA")
+                rgba.putalpha(_rounded_mask(w, h, CARD_R))
+            except Exception:
+                return
+            self._queue.put(("photo_ready", gen, path, rgba, zoom))
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _loading_cover(self, code, img):
         """Decode/resize on a worker thread so the UI never stalls."""
@@ -1209,8 +1242,9 @@ class JavThumbsApp(tk.Tk):
             img = load_cached_cover(code)
             cached = meta is not None and img is not None
             if not cached:
-                def cb(done_bytes, total_bytes):
-                    self._queue.put(("dl", gen, code, done_bytes, total_bytes))
+                def cb(done_bytes, total_bytes, rate=0.0):
+                    self._queue.put(("dl", gen, code, done_bytes,
+                                     total_bytes, rate))
 
                 def st(text, url=None):
                     self._queue.put(("stage", gen, code, text, url))
@@ -1438,13 +1472,12 @@ class JavThumbsApp(tk.Tk):
                         for c, p, parts in vids
                     ]
                     self._by_path = {e["path"]: e for e in self.entries}
+                    self._show_loading()
                     self._apply_filter()
                     self.status_var.set(
                         f"Found {len(vids)} videos — fetching covers…")
-                    self._dl_latest.clear()
-                    self._dl_samples.clear()
+                    self._dl_rates.clear()
                     self.speed_var.set("")
-                    self._show_loading()
                 elif kind == "cover":
                     _, _, code, path, meta, img = msg
                     entry = self._by_path.get(path)
@@ -1453,10 +1486,26 @@ class JavThumbsApp(tk.Tk):
                         self._hide_dl_progress(entry)
                         self._update_tile(path)
                         self._loading_cover(code, img)
+                        if self._loading is not None and img:
+                            self._prerender_photo(entry)
                         if self.translate_var.get():
                             self._request_translation(entry)
                     if self.filter_var.get().strip():
                         self._apply_filter()  # meta may affect matching
+                elif kind == "photo_ready":
+                    _, _, path, rgba, zoom = msg
+                    e = self._by_path.get(path)
+                    if (e is not None and zoom == self.zoom
+                            and e.get("photo_src") != "img"):
+                        try:
+                            e["photo"] = ImageTk.PhotoImage(rgba)
+                            e["photo_zoom"] = zoom
+                            e["photo_src"] = "img"
+                            if e.get("tile") is not None:
+                                e["tile"].itemconfigure(
+                                    e["cover_item"], image=e["photo"])
+                        except tk.TclError:
+                            pass
                 elif kind == "flow_ready":
                     self._flow_add(msg[2], msg[3])
                 elif kind == "stage":
@@ -1469,24 +1518,20 @@ class JavThumbsApp(tk.Tk):
                                 text=url if len(url) <= 95
                                 else url[:92] + "…")
                 elif kind == "dl":
-                    _, _, code, done_b, total_b = msg
+                    _, _, code, done_b, total_b, rate = msg
                     for e in self.entries:
                         if e["code"] == code and e.get("tile") is not None:
                             self._show_dl_progress(e, done_b, total_b)
-                    self._dl_latest[code] = done_b
                     now = time.time()
-                    self._dl_samples.append(
-                        (now, sum(self._dl_latest.values())))
-                    self._dl_samples = [s for s in self._dl_samples
-                                        if now - s[0] < 4]
+                    if rate > 0:
+                        self._dl_rates[code] = (rate, now)
+                    total_rate = sum(r for r, ts in self._dl_rates.values()
+                                     if now - ts < 2.5)
                     speed = ""
-                    if len(self._dl_samples) > 1:
-                        (t0, b0), (t1, b1) = (self._dl_samples[0],
-                                              self._dl_samples[-1])
-                        if t1 > t0:
-                            rate = (b1 - b0) / (t1 - t0)
-                            speed = (f"{rate / 1e6:.1f} MB/s" if rate >= 1e6
-                                     else f"{rate / 1e3:.0f} KB/s")
+                    if total_rate > 0:
+                        speed = (f"{total_rate / 1e6:.1f} MB/s"
+                                 if total_rate >= 1e6
+                                 else f"{total_rate / 1e3:.0f} KB/s")
                     self.speed_var.set(speed)
                     self._loading_stats(speed, code, done_b, total_b)
                 elif kind == "translated":
@@ -1759,6 +1804,11 @@ class JavThumbsApp(tk.Tk):
         """Incremental layout: re-grid existing cards, build only new ones,
         hide filtered-out ones. Cheap enough to run per keystroke."""
         if self._building:
+            return
+        if self._loading is not None:
+            # grid is hidden behind the loading screen — don't burn UI
+            # time building cards now; build once when it closes
+            self._relayout_pending = True
             return
         cols = max(1, self.canvas.winfo_width() // self._tile_w)
         self._building = True
