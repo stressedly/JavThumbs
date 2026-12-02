@@ -1468,9 +1468,11 @@ class JavThumbsApp(tk.Tk):
 
     # ---------- queue / UI updates ----------
     def _drain_queue(self):
+        n = 0
         try:
             for _ in range(40):
                 msg = self._queue.get_nowait()
+                n += 1
                 if msg[1] != self._scan_gen:
                     continue  # stale scan
                 kind = msg[0]
@@ -1612,7 +1614,7 @@ class JavThumbsApp(tk.Tk):
                     self._hide_loading()
         except queue.Empty:
             pass
-        self.after(100, self._drain_queue)
+        self.after(15 if n >= 40 else 100, self._drain_queue)
 
     # ---------- grid ----------
     def _matches(self, e, f):
