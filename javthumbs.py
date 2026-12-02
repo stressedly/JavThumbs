@@ -18,6 +18,7 @@ import queue
 from pathlib import Path
 
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import ttk, filedialog, messagebox
 
 import requests
@@ -63,8 +64,13 @@ HEADERS = {
 JUNK_TAGS = {"tags", "censored", "uncensored", "western", "fc2", "anime"}
 
 
+TAG_COUNT_RE = re.compile(r"\(\d+\)$")
+
+
 def clean_tags(tags):
-    return [t for t in tags or [] if t.lower() not in JUNK_TAGS]
+    """Drop site categories and tag-cloud entries with vote counts."""
+    return [t for t in tags or []
+            if t.lower() not in JUNK_TAGS and not TAG_COUNT_RE.search(t)]
 
 
 def display_tags(app, e):
@@ -345,7 +351,7 @@ def _meta_javgg(code):
             r'href="https://javgg\.net/(?:tag|genre)/[^"]+"[^>]*>'
             r"([^<]{1,40})</a>", r.text):
         t = t.strip()
-        if t and t not in tags:
+        if t and t.lower() not in (x.lower() for x in tags):
             tags.append(t)
     tags = clean_tags(tags)
     if not title and not tags:
@@ -705,6 +711,7 @@ class JavThumbsApp(tk.Tk):
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         META_DIR.mkdir(parents=True, exist_ok=True)
 
+        self._chip_font = tkfont.Font(family="sans-serif", size=8)
         self._build_style()
         self._build_ui()
         self.after(100, self._drain_queue)
@@ -1613,12 +1620,9 @@ class JavThumbsApp(tk.Tk):
                                justify="left",
                                wraplength=self.card_w - 24)
         title_label.pack(fill=tk.X)
-        tags_label = tk.Label(txt, text="", bg=BG_CARD, fg=ACCENT,
-                              font=("sans-serif", 8), anchor="w",
-                              justify="left", wraplength=self.card_w - 24,
-                              cursor="hand2")
-        tags_label.pack(fill=tk.X)
-        tags_label.bind("<Button-1>", lambda ev, e=e: self._filter_by_tags(e))
+        tags_cv = tk.Canvas(txt, bg=BG_CARD, highlightthickness=0, bd=0,
+                            height=0)
+        tags_cv.pack(fill=tk.X)
         cv.create_window(self.card_w // 2, self.card_img_h + 8,
                          window=txt, anchor="n", width=self.card_w - 24)
 
@@ -1639,10 +1643,10 @@ class JavThumbsApp(tk.Tk):
         e.update(tile=cv, card=card, cover_item=cover_item,
                  txt_frame=txt, code_label=code_label,
                  title_label=title_label, card_h_px=None,
-                 tags_label=tags_label, qb_items=[],
+                 tags_cv=tags_cv, qb_items=[],
                  spin=(spin_bg, spin_arc, spin_txt))
 
-        for w in (cv, txt, code_label, title_label, tags_label):
+        for w in (cv, txt, code_label, title_label, tags_cv):
             w.bind("<Double-Button-1>", lambda ev, p=e["path"]: self.play(p))
             w.bind("<Button-3>", lambda ev, p=e["path"]: self.play(p))
             w.bind("<Enter>", lambda ev, e=e: self._hover(e, True))
@@ -1887,10 +1891,10 @@ class JavThumbsApp(tk.Tk):
                 continue
             if show:
                 e["title_label"].pack(fill=tk.X, after=e["code_label"])
-                e["tags_label"].pack(fill=tk.X, after=e["title_label"])
+                e["tags_cv"].pack(fill=tk.X, after=e["title_label"])
             else:
                 e["title_label"].pack_forget()
-                e["tags_label"].pack_forget()
+                e["tags_cv"].pack_forget()
             self._fit_card(e)
 
     def _show_dl_progress(self, e, done, total):
@@ -1921,6 +1925,46 @@ class JavThumbsApp(tk.Tk):
         except tk.TclError:
             pass
 
+    def _layout_chips(self, e):
+        cv = e.get("tags_cv")
+        if cv is None:
+            return
+        cv.delete("all")
+        tags = display_tags(self, e)
+        if not tags:
+            cv.configure(height=0)
+            return
+        f = self._chip_font
+        chip_h, gap = 18, 5
+        max_w = self.card_w - 24
+        x = y = 0
+        for t in tags:
+            w = f.measure(t) + 16
+            if x + w > max_w and x > 0:
+                x = 0
+                y += chip_h + gap
+            chip_tag = f"chip_{x}_{y}"
+            rect = self._rounded_rect(cv, x, y, x + w, y + chip_h, 9,
+                                      fill="#262640", outline="",
+                                      tags=chip_tag)
+            txt_id = cv.create_text(x + w / 2, y + chip_h / 2, text=t,
+                                    fill=ACCENT, font=f, tags=chip_tag)
+            cv.tag_bind(chip_tag, "<Button-1>",
+                        lambda ev, t=t: self._filter_single_tag(t))
+            cv.tag_bind(chip_tag, "<Enter>",
+                        lambda ev, r=rect: cv.itemconfigure(
+                            r, fill="#3a3a5c"))
+            cv.tag_bind(chip_tag, "<Leave>",
+                        lambda ev, r=rect: cv.itemconfigure(
+                            r, fill="#262640"))
+            x += w + gap
+        cv.configure(height=y + chip_h)
+
+    def _filter_single_tag(self, tag):
+        self.selected_tags = {tag}
+        self._update_tags_btn()
+        self._apply_filter()
+
     def _render_meta(self, e):
         if e.get("title_label") is None:
             return
@@ -1929,9 +1973,7 @@ class JavThumbsApp(tk.Tk):
         if self.translate_var.get() and meta.get("title_en"):
             title = meta["title_en"]
         e["title_label"].configure(text=title)
-        tags = display_tags(self, e)
-        e["tags_label"].configure(
-            text=" · ".join(tags) if tags else "")
+        self._layout_chips(e)
         self._fit_card(e)
 
     @staticmethod
