@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Launch JavThumbs using the project venv (for local translation support).
+cd "$(dirname "$0")"
+
+if [ ! -x .venv/bin/python ]; then
+    echo "No .venv found — create it with:" >&2
+    echo "  python3 -m venv --system-site-packages .venv" >&2
+    echo "  .venv/bin/pip install --no-deps argostranslate" >&2
+    echo "  .venv/bin/pip install ctranslate2 sentencepiece sacremoses minisbd" >&2
+    echo "Falling back to system python (translation disabled)." >&2
+    exec python3 javthumbs.py "$@"
+fi
+
+exec .venv/bin/python javthumbs.py "$@"

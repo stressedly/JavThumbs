@@ -49,6 +49,13 @@ sudo apt install python3 python3-tk python3-pil python3-requests \
 ## Running
 
 ```sh
+./run
+```
+
+`run` launches the app with the project venv (enabling translation) and
+falls back to system python if the venv doesn't exist yet. To run manually:
+
+```sh
 python3 javthumbs.py
 ```
 

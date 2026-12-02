@@ -26,7 +26,9 @@ from PIL import Image, ImageDraw, ImageTk
 VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".wmv", ".mov", ".m4v", ".ts", ".flv",
               ".mpg", ".mpeg"}
 
-CODE_RE = re.compile(r"\b([A-Za-z]{2,6})[-_ ]?(\d{2,5})\b")
+CODE_RE = re.compile(r"\b([A-Za-z]{2,6})[-_ ]?(\d{2,5})(?!\d)")
+CODE_ALNUM_RE = re.compile(r"\b([A-Za-z]{1,4}\d{1,3})[-_ ](\d{2,5})(?!\d)")
+FC2_RE = re.compile(r"\bFC2[-_ ]?PPV[-_ ]?(\d{5,8})", re.I)
 DOMAIN_PREFIX_RE = re.compile(
     r"^(?:[a-z0-9-]+\.)+(?:com|net|cc|tv|xyz|me|io|vip|top|co|info)@", re.I)
 DOMAIN_RE = re.compile(
@@ -35,7 +37,9 @@ CJK_RE = re.compile(r"[぀-ヿ㐀-鿿豈-﫿]")
 
 CACHE_DIR = Path(__file__).resolve().parent / "cache"
 META_DIR = CACHE_DIR / "meta"
-THUMB_W, THUMB_H = 300, 200
+THUMB_W, THUMB_H = 300, 200  # card size at 100% zoom
+CARD_R = 18                  # card corner radius
+CARD_TEXT_H = 94             # text area below the cover
 
 # palette
 BG = "#141419"
@@ -52,10 +56,29 @@ HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
-PLACEHOLDER = None  # built lazily once Tk exists
 
 
 # ---------------------------------------------------------------- filenames
+
+JUNK_TAGS = {"tags", "censored", "uncensored", "western", "fc2", "anime"}
+
+
+def clean_tags(tags):
+    return [t for t in tags or [] if t.lower() not in JUNK_TAGS]
+
+
+def display_tags(app, e):
+    """Tags in the language currently shown (English when translated),
+    with site categories included when 'All categories' is on."""
+    meta = e.get("meta") or {}
+    if app.translate_var.get() and meta.get("tags_en"):
+        tags = meta["tags_en"]
+    else:
+        tags = meta.get("tags") or []
+    if app.all_cats_var.get():
+        return list(tags)
+    return [t for t in tags if t.lower() not in JUNK_TAGS]
+
 
 def extract_code(filename: str):
     """Pull a JAV code like BDSR483 or SSIS-001 out of a filename.
@@ -66,7 +89,15 @@ def extract_code(filename: str):
     stem = Path(filename).stem
     stem = DOMAIN_PREFIX_RE.sub("", stem)
     stem = DOMAIN_RE.sub(" ", stem)
+    # "_" is a word char, so \b never fires next to it; treat as separator
+    stem = stem.replace("_", " ")
+    m = FC2_RE.search(stem)
+    if m:
+        return f"FC2-PPV-{m.group(1)}"
     m = CODE_RE.search(stem)
+    if not m:
+        # codes with a letter+digit prefix, e.g. T28-642
+        m = CODE_ALNUM_RE.search(stem)
     if not m:
         return None
     return f"{m.group(1).upper()}-{m.group(2)}"
@@ -79,12 +110,29 @@ def is_ad(filename: str) -> bool:
 
 
 def scan_folder(root: Path):
-    """Return list of (code_or_None, video_path) for every video under root."""
+    """Return [code_or_None, video_path, parts_list] for videos under root.
+
+    Multi-part releases (same code, same folder, e.g. "..._1.mp4" and
+    "..._2.mp4") are merged into a single entry whose parts list holds
+    every file in playback order.
+    """
     found = []
+    index = {}
     for dirpath, _dirnames, filenames in os.walk(root):
-        for name in filenames:
-            if Path(name).suffix.lower() in VIDEO_EXTS and not is_ad(name):
-                found.append((extract_code(name), Path(dirpath) / name))
+        for name in sorted(filenames):
+            check = name[:-4] if name.lower().endswith(".!qb") else name
+            if Path(check).suffix.lower() not in VIDEO_EXTS or is_ad(check):
+                continue
+            code = extract_code(check)
+            p = Path(dirpath) / name
+            key = (dirpath, code) if code else None
+            if key and key in index:
+                index[key][2].append(p)
+                continue
+            entry = [code, p, [p]]
+            found.append(entry)
+            if key:
+                index[key] = entry
     found.sort(key=lambda t: (t[0] is None, t[0] or "", t[1].name.lower()))
     return found
 
@@ -178,10 +226,8 @@ def _meta_from_markdown(text, code):
     m = re.search(r"^## \*\*([^*]+)\*\*\*\*(.+?)\*\*\s*$", text, re.M)
     if m:
         title = m.group(2).strip()
-    tags = re.findall(r"\[([^\]]+)\]\(https://javdb\.com/tags[^)]*\)", text)
-    tags = [t for t in tags if t.lower() not in ("tags", "censored",
-                                                 "uncensored", "western",
-                                                 "fc2", "anime")]
+    tags = clean_tags(re.findall(
+        r"\[([^\]]+)\]\(https://javdb\.com/tags[^)]*\)", text))
     if not title and not tags:
         return None
     return {"title": title, "tags": tags}
@@ -206,7 +252,8 @@ def _meta_direct(movie_url):
         t = re.sub(r"\s+", " ", t).strip()
         t = re.sub(r"^[A-Za-z]{2,6}[-_]?\d{2,5}\s*", "", t)
         title = t or None
-    tags = re.findall(r'href="/tags[^"]*"[^>]*>([^<]+)</a>', r.text)
+    tags = clean_tags(re.findall(r'href="/tags[^"]*"[^>]*>([^<]+)</a>',
+                                 r.text))
     if not title and not tags:
         return None
     return {"title": title, "tags": tags}
@@ -246,10 +293,73 @@ def _fetch_javbus_cover(code: str) -> bytes | None:
     return img.content if img.status_code == 200 and img.content else None
 
 
-def fetch_all(code: str, progress=None):
+def _meta_fc2(code):
+    """Title/tags from the official FC2 marketplace (via reader proxy)."""
+    m = re.match(r"FC2-PPV-(\d+)", code, re.I)
+    if not m:
+        return None
+    try:
+        r = requests.get(
+            "https://r.jina.ai/https://adult.contents.fc2.com"
+            f"/article/{m.group(1)}/", timeout=(5, 40))
+    except Exception:
+        return None
+    if r.status_code != 200:
+        return None
+    title = None
+    tm = re.search(r"^Title: (.+)$", r.text, re.M)
+    if tm:
+        title = tm.group(1).strip()
+    tags = re.findall(
+        r"\[([^\]]+)\]\(https://adult\.contents\.fc2\.com/search/\?tag=",
+        r.text)
+    covers = re.findall(
+        r"https://contents-thumbnail\d\.fc2\.com/w\d+/[^)\s]+\.(?:jpg|png)",
+        r.text)
+    cover = None
+    if covers:
+        big = [u for u in covers if "/w1280/" in u]
+        cover = big[0] if big else covers[0]
+    if not title and not tags:
+        return None
+    return {"title": title, "tags": tags, "cover": cover}
+
+
+def _meta_javgg(code):
+    """English title/tags from javgg.net (direct article URLs)."""
+    try:
+        r = _get(f"https://javgg.net/jav/{code.lower()}/")
+    except Exception:
+        return None
+    if r.status_code != 200 or "h1titlesingle" not in r.text:
+        return None
+    title = None
+    tm = re.search(r'<h1 class="h1titlesingle">(.*?)</h1>', r.text, re.S)
+    if tm:
+        t = re.sub(r"<[^>]+>", "", tm.group(1)).strip()
+        t = re.sub(r"\s*-\s*JavGG\.net\s*$", "", t)
+        t = re.sub(r"^[A-Za-z0-9-]+\s*[-–]?\s*", "", t)  # drop code prefix
+        title = t or None
+    tags = []
+    for t in re.findall(
+            r'href="https://javgg\.net/(?:tag|genre)/[^"]+"[^>]*>'
+            r"([^<]{1,40})</a>", r.text):
+        t = t.strip()
+        if t and t not in tags:
+            tags.append(t)
+    tags = clean_tags(tags)
+    if not title and not tags:
+        return None
+    return {"title": title, "tags": tags}
+
+
+META_SOURCES = ["Auto", "JavDB", "FC2 Official", "JavGG"]
+
+
+def fetch_all(code: str, progress=None, source="Auto"):
     """Fetch (meta_dict_or_None, cover_bytes_or_None) for a JAV code."""
     movie_url = cover_url = None
-    meta = img = None
+    img = None
     for attempt in range(2):
         search = _search_direct(code) or _search_proxy(code)
         if search:
@@ -258,10 +368,55 @@ def fetch_all(code: str, progress=None):
         time.sleep(2)
     if cover_url:
         img = _get_cover_image(cover_url, progress)
-    if movie_url:
-        meta = _meta_direct(movie_url) or _meta_proxy(movie_url)
     if img is None:
         img = _fetch_javbus_cover(code)
+
+    def javdb_meta():
+        if not movie_url:
+            return None
+        return _meta_direct(movie_url) or _meta_proxy(movie_url)
+
+    getters = {"JavDB": javdb_meta, "FC2 Official": lambda: _meta_fc2(code),
+               "JavGG": lambda: _meta_javgg(code)}
+    if source == "Auto":
+        if code.upper().startswith("FC2"):
+            chain = ["FC2 Official", "JavDB"]
+        else:
+            chain = ["JavDB", "JavGG"]
+    else:
+        chain = [source] + [s for s in getters
+                            if s != source and s != "Auto"]
+    title, tags, title_en = None, [], None
+    alt_cover = None
+    for name in chain:
+        try:
+            m = getters[name]()
+        except Exception:
+            m = None
+        if not m:
+            continue
+        if alt_cover is None and m.get("cover"):
+            alt_cover = m["cover"]
+        mt = m.get("title")
+        if mt:
+            if name == "JavGG":  # javgg titles are English
+                title_en = title_en or mt
+            elif not title:
+                title = mt
+        if not tags and m.get("tags"):
+            tags = m["tags"]
+        if title and tags and title_en:
+            break
+    if not title:
+        title = title_en
+        title_en = None
+    if img is None and alt_cover:
+        img = _get_cover_image(alt_cover, progress)
+    meta = None
+    if title or tags:
+        meta = {"title": title, "tags": tags}
+        if title_en:
+            meta["title_en"] = title_en
     return meta, img
 
 
@@ -360,6 +515,101 @@ def has_japanese(text: str) -> bool:
     return bool(text) and bool(CJK_RE.search(text))
 
 
+# --------------------------------------------------------------- qbittorrent
+
+QB_API = "http://localhost:8080/api/v2"
+QB_BT_BACKUP = Path.home() / ".local" / "share" / "qBittorrent" / "BT_backup"
+
+
+def _bdecode(data, i=0):
+    c = data[i:i + 1]
+    if c == b"i":
+        j = data.index(b"e", i)
+        return int(data[i + 1:j]), j + 1
+    if c == b"l":
+        out = []
+        i += 1
+        while data[i:i + 1] != b"e":
+            v, i = _bdecode(data, i)
+            out.append(v)
+        return out, i + 1
+    if c == b"d":
+        out = {}
+        i += 1
+        while data[i:i + 1] != b"e":
+            k, i = _bdecode(data, i)
+            v, i = _bdecode(data, i)
+            out[k] = v
+        return out, i + 1
+    j = data.index(b":", i)
+    n = int(data[i:j])
+    return data[j + 1:j + 1 + n], j + 1 + n
+
+
+def _qb_via_api():
+    try:
+        r = requests.get(f"{QB_API}/torrents/info", timeout=3)
+        data = r.json()
+        if not isinstance(data, list):
+            return None  # something else is listening on this port
+        out = []
+        for t in data:
+            progress = t.get("progress", 1)
+            if progress >= 1:
+                continue
+            out.append({
+                "path": t.get("content_path")
+                        or os.path.join(t.get("save_path", ""),
+                                        t.get("name", "")),
+                "code": extract_code(t.get("name", "")),
+                "progress": progress,
+            })
+        return out
+    except Exception:
+        return None
+
+
+def _qb_via_fastresume():
+    """Read incomplete torrents straight from qBittorrent's BT_backup.
+
+    Works without the WebUI; progress is the fraction of pieces present in
+    the resume bitfield.
+    """
+    if not QB_BT_BACKUP.is_dir():
+        return None
+    out = []
+    for f in QB_BT_BACKUP.glob("*.fastresume"):
+        try:
+            d, _ = _bdecode(f.read_bytes())
+            if d.get(b"finished_time", 0) or d.get(b"completed_time", 0):
+                continue  # finished
+            name = (d.get(b"qBt-name") or d.get(b"name") or b"").decode(
+                "utf-8", "replace")
+            save_path = (d.get(b"qBt-savePath") or d.get(b"save_path")
+                         or b"").decode("utf-8", "replace")
+            bitfield = d.get(b"pieces", b"")
+            npieces = len(d.get(b"piece_priority") or ()) \
+                or len(bitfield) * 8
+            have = sum(b.bit_count() for b in bitfield)
+            progress = min(have / npieces, 1.0) if npieces else 0.0
+            out.append({
+                "path": os.path.join(save_path, name),
+                "code": extract_code(name),
+                "progress": progress,
+            })
+        except Exception:
+            continue
+    return out
+
+
+def qb_incomplete():
+    """Incomplete torrents: [{path, code, progress}], [] if unavailable."""
+    result = _qb_via_api()
+    if result is None:
+        result = _qb_via_fastresume()
+    return result or []
+
+
 # ----------------------------------------------------------------------- UI
 
 def pick_folder_native(parent):
@@ -388,6 +638,21 @@ def pick_folder_native(parent):
 
 
 RECENTS_PATH = CACHE_DIR / "recents.json"
+SETTINGS_PATH = CACHE_DIR / "settings.json"
+
+
+def load_settings():
+    try:
+        return json.loads(SETTINGS_PATH.read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(settings):
+    try:
+        SETTINGS_PATH.write_text(json.dumps(settings), "utf-8")
+    except OSError:
+        pass
 
 
 def load_recents():
@@ -418,6 +683,24 @@ class JavThumbsApp(tk.Tk):
         self._queue = queue.Queue()
         self._scan_gen = 0
         self._cols = 0
+        self._tip_job = None
+        self._zoom_job = None
+        self._filter_job = None
+        self._fit_scheduled = False
+        self._preview_widgets = None
+        self._preview_entry = None
+        self._dl_latest = {}      # code -> bytes downloaded so far
+        self._dl_samples = []     # (time, total bytes) for speed calc
+        self._loading = None      # loading-screen widgets dict
+        self._loading_skip = False
+        try:
+            self.zoom = min(2.0, max(0.5,
+                                     float(load_settings().get("zoom", 1.0))))
+        except (TypeError, ValueError):
+            self.zoom = 1.0
+        self._placeholder = None
+        self._building = False
+        self._update_card_dims()
 
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         META_DIR.mkdir(parents=True, exist_ok=True)
@@ -425,6 +708,19 @@ class JavThumbsApp(tk.Tk):
         self._build_style()
         self._build_ui()
         self.after(100, self._drain_queue)
+        self.after(15000, self._poll_qb)
+
+    def _update_card_dims(self):
+        self.card_w = int(THUMB_W * self.zoom)
+        self.card_img_h = int(THUMB_H * self.zoom)
+        self.card_h = self.card_img_h + CARD_TEXT_H
+
+    def _poll_qb(self):
+        if self.entries:
+            def work():
+                self._queue.put(("qb", self._scan_gen, qb_incomplete()))
+            threading.Thread(target=work, daemon=True).start()
+        self.after(15000, self._poll_qb)
 
     # ---------- look & feel ----------
     def _build_style(self):
@@ -459,7 +755,7 @@ class JavThumbsApp(tk.Tk):
         tk.Label(top, text="Filter", bg=BG, fg=FG_DIM,
                  font=("sans-serif", 10)).pack(side=tk.LEFT, padx=(18, 6))
         self.filter_var = tk.StringVar()
-        self.filter_var.trace_add("write", lambda *_: self._apply_filter())
+        self.filter_var.trace_add("write", lambda *_: self._debounced_filter())
         fentry = tk.Entry(top, textvariable=self.filter_var, width=24,
                           bg="#22222e", fg=FG, insertbackground=FG,
                           relief=tk.FLAT, highlightthickness=1,
@@ -471,6 +767,49 @@ class JavThumbsApp(tk.Tk):
         clear.bind("<Button-1>", lambda _e: self.filter_var.set(""))
         clear.bind("<Enter>", lambda _e: clear.configure(fg=FG))
         clear.bind("<Leave>", lambda _e: clear.configure(fg=FG_DIM))
+
+        self.selected_tags = set()
+        self.tags_btn = self._flat_button(top, "Tags ▾", self._open_tag_picker)
+        self.tags_btn.pack(side=tk.LEFT, padx=(14, 0))
+
+        tk.Label(top, text="Source", bg=BG, fg=FG_DIM,
+                 font=("sans-serif", 10)).pack(side=tk.LEFT, padx=(14, 4))
+        self.source_var = tk.StringVar(value="Auto")
+        self._source_snapshot = "Auto"
+        src_menu = tk.OptionMenu(top, self.source_var, *META_SOURCES,
+                                 command=lambda _: self._on_source_change())
+        src_menu.configure(bg="#2a2a38", fg=FG, activebackground=ACCENT,
+                           activeforeground="#101018", relief=tk.FLAT,
+                           highlightthickness=0, padx=8)
+        src_menu["menu"].configure(bg="#22222e", fg=FG,
+                                   activebackground=ACCENT,
+                                   activeforeground="#101018")
+        src_menu.pack(side=tk.LEFT)
+
+        self._flat_button(top, "−", lambda: self.set_zoom(self.zoom - 0.1)
+                          ).pack(side=tk.LEFT, padx=(18, 0))
+        self.zoom_label = tk.Label(top, text=f"{int(self.zoom * 100)}%",
+                                   bg=BG, fg=FG_DIM,
+                                   font=("sans-serif", 9), width=5)
+        self.zoom_label.pack(side=tk.LEFT)
+        self._flat_button(top, "+", lambda: self.set_zoom(self.zoom + 0.1)
+                          ).pack(side=tk.LEFT)
+
+        self.completed_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(top, text="Completed only",
+                        variable=self.completed_var,
+                        command=self._apply_filter).pack(side=tk.RIGHT,
+                                                         padx=(0, 10))
+
+        self.jav_only_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(top, text="JAV only",
+                        variable=self.jav_only_var,
+                        command=self._apply_filter).pack(side=tk.RIGHT)
+
+        self.all_cats_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(top, text="All categories",
+                        variable=self.all_cats_var,
+                        command=self._rerender_tags).pack(side=tk.RIGHT)
 
         self.details_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(top, text="Show title & tags",
@@ -487,8 +826,6 @@ class JavThumbsApp(tk.Tk):
         self.translate_btn.pack(side=tk.RIGHT, padx=(0, 10))
 
         self.path_var = tk.StringVar(value="")
-        tk.Label(top, textvariable=self.path_var, bg=BG, fg=FG_DIM,
-                 font=("sans-serif", 9)).pack(side=tk.RIGHT, padx=14)
 
         # scrollable thumbnail canvas
         self.canvas = tk.Canvas(self, bg=BG, highlightthickness=0)
@@ -503,16 +840,25 @@ class JavThumbsApp(tk.Tk):
         self.grid_frame.bind("<Configure>", lambda e: self.canvas.configure(
             scrollregion=self.canvas.bbox("all")))
         # wheel scrolling: <MouseWheel> covers Windows/macOS,
-        # Button-4/5 covers X11 (wheel, touchpad)
-        self.canvas.bind_all("<MouseWheel>", lambda e: self.canvas.yview_scroll(
-            -1 if e.delta > 0 else 1, "units"))
-        self.canvas.bind_all("<Button-4>",
-                             lambda e: self.canvas.yview_scroll(-3, "units"))
-        self.canvas.bind_all("<Button-5>",
-                             lambda e: self.canvas.yview_scroll(3, "units"))
+        # Button-4/5 covers X11 (wheel, touchpad).
+        # All feed an eased pixel-scroll animator for smooth motion.
+        self._scroll_target = None
+        self._scroll_job = None
+        self.canvas.bind_all("<MouseWheel>", lambda e: self._wheel_scroll(
+            -60 if e.delta > 0 else 60))
+        self.canvas.bind_all("<Button-4>", lambda e: self._wheel_scroll(-60))
+        self.canvas.bind_all("<Button-5>", lambda e: self._wheel_scroll(60))
+        # Ctrl+wheel zooms the cards
+        self.canvas.bind_all("<Control-Button-4>",
+                             lambda e: self.set_zoom(self.zoom + 0.1))
+        self.canvas.bind_all("<Control-Button-5>",
+                             lambda e: self.set_zoom(self.zoom - 0.1))
+        self.canvas.bind_all("<Control-MouseWheel>",
+                             lambda e: self.set_zoom(
+                                 self.zoom + (0.1 if e.delta > 0 else -0.1)))
         self.canvas.bind("<Configure>", self._on_canvas_configure)
 
-        self._tile_w = THUMB_W + 60  # refined after the first tile is built
+        self._tile_w = self.card_w + 22  # refined after the first tile
 
         # status bar with progress
         bar = tk.Frame(self, bg=BG_BAR)
@@ -523,6 +869,68 @@ class JavThumbsApp(tk.Tk):
                  padx=10, pady=4).pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.progress = ttk.Progressbar(bar, length=220, mode="determinate")
         # packed only while fetching
+        self.speed_var = tk.StringVar(value="")
+        tk.Label(bar, textvariable=self.speed_var, bg=BG_BAR, fg=ACCENT,
+                 font=("monospace", 9), padx=8).pack(side=tk.RIGHT)
+        tk.Label(bar, textvariable=self.path_var, bg=BG_BAR, fg=FG_DIM,
+                 font=("sans-serif", 9), padx=10).pack(side=tk.RIGHT)
+
+    # ---------- loading screen ----------
+    def _show_loading(self):
+        self._loading_skip = False
+        self._hide_loading()
+        f = tk.Frame(self.canvas, bg=BG)
+        f.place(x=0, y=0, relwidth=1, relheight=1)
+        inner = tk.Frame(f, bg=BG)
+        inner.place(relx=0.5, rely=0.45, anchor="center")
+        img_label = tk.Label(inner, bg=BG)
+        img_label.pack()
+        code_label = tk.Label(inner, text="Fetching covers…", bg=BG, fg=FG,
+                              font=("sans-serif", 13, "bold"))
+        code_label.pack(pady=(14, 4))
+        stats_label = tk.Label(inner, text="", bg=BG, fg=FG_DIM,
+                               font=("monospace", 10))
+        stats_label.pack()
+        bar = ttk.Progressbar(inner, length=380, mode="determinate")
+        bar.pack(pady=(12, 0))
+        skip = self._flat_button(inner, "✕  Skip", self._dismiss_loading)
+        skip.pack(pady=(16, 0))
+        self._loading = {"frame": f, "img": img_label, "code": code_label,
+                         "stats": stats_label, "bar": bar, "photo": None}
+
+    def _dismiss_loading(self):
+        self._loading_skip = True
+        self._hide_loading()
+
+    def _hide_loading(self):
+        if self._loading is not None:
+            try:
+                self._loading["frame"].destroy()
+            except tk.TclError:
+                pass
+            self._loading = None
+
+    def _loading_cover(self, code, img):
+        if self._loading is None or not img:
+            return
+        try:
+            im = Image.open(io.BytesIO(img)).convert("RGB")
+            im.thumbnail((280, 380))
+            photo = ImageTk.PhotoImage(im)
+            self._loading["photo"] = photo
+            self._loading["img"].configure(image=photo)
+            self._loading["code"].configure(text=code or "")
+        except Exception:
+            pass
+
+    def _loading_stats(self, speed, code, done_b, total_b):
+        if self._loading is None:
+            return
+        pct = f" — {done_b * 100 // total_b}%" if total_b else ""
+        mb = (f"{done_b / 1e6:.2f}MB/{total_b / 1e6:.2f}MB" if total_b
+              else f"{done_b / 1e6:.2f}MB")
+        self._loading["stats"].configure(
+            text=f"{code}  {mb}{pct}   {speed}")
 
     # ---------- scanning ----------
     def choose_folder(self):
@@ -550,6 +958,7 @@ class JavThumbsApp(tk.Tk):
     def start_scan(self, root: Path):
         self.path_var.set(str(root))
         self._remember_folder(str(root))
+        self._source_snapshot = self.source_var.get()
         self.entries.clear()
         self._scan_gen += 1
         gen = self._scan_gen
@@ -562,7 +971,8 @@ class JavThumbsApp(tk.Tk):
 
         vids = scan_folder(root)
         self._queue.put(("scanned", gen, vids))
-        coded = [(c, p) for c, p in vids if c]
+        self._queue.put(("qb", gen, qb_incomplete()))
+        coded = [(c, p) for c, p, _parts in vids if c]
         total = len(coded)
         self._queue.put(("progress", gen, 0, total, ""))
 
@@ -573,7 +983,8 @@ class JavThumbsApp(tk.Tk):
             if not cached:
                 def cb(done_bytes, total_bytes):
                     self._queue.put(("dl", gen, code, done_bytes, total_bytes))
-                new_meta, new_img = fetch_all(code, cb)
+                new_meta, new_img = fetch_all(code, cb,
+                                              self._source_snapshot)
                 if new_meta and meta is None:
                     meta = new_meta
                     save_cached_meta(code, meta)
@@ -596,6 +1007,121 @@ class JavThumbsApp(tk.Tk):
                 self._queue.put(("progress", gen, done, total,
                                  f"{code}{' (cached)' if cached else ''}"))
         self._queue.put(("done", gen, len(vids)))
+
+    # ---------- qbittorrent ----------
+    def _apply_qb(self, torrents):
+        used = set()
+        for e in self.entries:
+            pct = None
+            sp = str(e["path"])
+            for i, t in enumerate(torrents):
+                if t["path"] and (sp == t["path"] or sp.startswith(
+                        t["path"].rstrip("/") + "/")):
+                    pct = t["progress"]
+                    used.add(i)
+                    break
+            if pct is None and e["code"]:
+                for i, t in enumerate(torrents):
+                    if t["code"] and t["code"] == e["code"]:
+                        pct = t["progress"]
+                        used.add(i)
+                        break
+            e["qb"] = pct
+            self._render_qb(e)
+
+        # ghost cards for incomplete torrents outside the scanned folder
+        added = False
+        for i, t in enumerate(torrents):
+            if i in used or not t["path"]:
+                continue
+            path = Path(t["path"])
+            if any(e["path"] == path for e in self.entries):
+                continue
+            e = {"code": t["code"] or extract_code(path.name),
+                 "path": path, "img": None, "meta": None, "photo": None,
+                 "tile": None, "qb": t["progress"], "ghost": True}
+            self.entries.append(e)
+            added = True
+            if e["code"]:
+                threading.Thread(target=self._ghost_fetch,
+                                 args=(self._scan_gen, e["code"], path),
+                                 daemon=True).start()
+        if added or self.completed_var.get():
+            self._apply_filter()
+
+    def _ghost_fetch(self, gen, code, path):
+        meta = load_cached_meta(code)
+        img = load_cached_cover(code)
+        if meta is None or img is None:
+            new_meta, new_img = fetch_all(code, source=self._source_snapshot)
+            if new_meta and meta is None:
+                meta = new_meta
+                save_cached_meta(code, meta)
+            if new_img and img is None:
+                img = new_img
+                save_cached_cover(code, img)
+        self._queue.put(("cover", gen, code, path, meta, img))
+
+    def _on_source_change(self):
+        """Re-fetch metadata for entries that currently have no tags."""
+        self._source_snapshot = self.source_var.get()
+        targets = [e for e in self.entries
+                   if e["code"]
+                   and not clean_tags((e.get("meta") or {}).get("tags"))]
+        if not targets:
+            return
+        gen = self._scan_gen
+        self.status_var.set(
+            f"Re-fetching tags for {len(targets)} videos "
+            f"from {self._source_snapshot}…")
+
+        def work(e):
+            try:
+                meta, _img = fetch_all(e["code"],
+                                       source=self._source_snapshot)
+            except Exception:
+                return
+            if meta and clean_tags(meta.get("tags")):
+                old = e.get("meta") or {}
+                if not meta.get("title"):
+                    meta["title"] = old.get("title")
+                save_cached_meta(e["code"], meta)
+                self._queue.put(("cover", gen, e["code"], e["path"],
+                                 meta, e.get("img")))
+
+        def pool():
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                list(ex.map(work, targets))
+            self._queue.put(("done_refetch", gen, len(targets)))
+
+        threading.Thread(target=pool, daemon=True).start()
+
+    def _render_qb(self, e):
+        cv = e.get("tile")
+        if cv is None:
+            return
+        for item in e.get("qb_items", []):
+            cv.delete(item)
+        e["qb_items"] = []
+        pct = e.get("qb")
+        if pct is None:
+            return
+        try:
+            cx, cy, rr = 26, 26, 17
+            bg = cv.create_oval(cx - rr, cy - rr, cx + rr, cy + rr,
+                                fill="#101016", outline="#33334a")
+            arc = cv.create_arc(cx - rr + 4, cy - rr + 4,
+                                cx + rr - 4, cy + rr - 4,
+                                start=90, style="arc",
+                                extent=-max(2, pct * 359.9),
+                                outline="#ffffff", width=3)
+            txt = cv.create_text(cx, cy, text=f"{pct * 100:.0f}",
+                                 fill="white",
+                                 font=("sans-serif", 8, "bold"))
+            e["qb_items"] = [bg, arc, txt]
+        except tk.TclError:
+            pass
 
     # ---------- translation ----------
     def _toggle_translate(self):
@@ -628,7 +1154,11 @@ class JavThumbsApp(tk.Tk):
     def _request_translation(self, e):
         meta = e.get("meta") or {}
         title = meta.get("title")
-        if not title or meta.get("title_en") or not has_japanese(title):
+        tags = clean_tags(meta.get("tags"))
+        need_title = bool(title and has_japanese(title)
+                          and not meta.get("title_en"))
+        need_tags = bool(tags and not meta.get("tags_en"))
+        if not (need_title or need_tags):
             return
         key = e["code"] or str(e["path"])
         if key in self._tr_pending:
@@ -638,22 +1168,30 @@ class JavThumbsApp(tk.Tk):
             self._tr_thread = threading.Thread(target=self._tr_worker,
                                                daemon=True)
             self._tr_thread.start()
-        self._tr_queue.put((self._scan_gen, key, e["path"], title))
+        self._tr_queue.put((self._scan_gen, key, e["path"],
+                            title if need_title else None,
+                            tags if need_tags else None))
 
     def _tr_worker(self):
         while True:
             try:
-                gen, key, path, title = self._tr_queue.get(timeout=5)
+                gen, key, path, title, tags = self._tr_queue.get(timeout=5)
             except queue.Empty:
                 return  # idle; thread exits, restarted on next request
-            text = translate_text(title)
+            text = translate_text(title) if title else None
+            tags_en = None
+            if tags:
+                tags_en = [translate_text(t) or t for t in tags]
             self._tr_pending.discard(key)
-            if text:
-                self._queue.put(("translated", gen, path, text))
+            if text or tags_en:
+                self._queue.put(("translated", gen, path, text, tags_en))
 
     def _render_all_meta(self):
         for e in self.filtered:
             self._render_meta(e)
+
+    def _rerender_tags(self):
+        self._render_all_meta()
 
     # ---------- queue / UI updates ----------
     def _drain_queue(self):
@@ -665,14 +1203,24 @@ class JavThumbsApp(tk.Tk):
                 kind = msg[0]
                 if kind == "scanned":
                     _, _, vids = msg
+                    self._stop_video_preview()
+                    for w in self.grid_frame.winfo_children():
+                        w.destroy()
+                    self._thumb_refs.clear()
+                    self._cols = 0
                     self.entries = [
-                        {"code": c, "path": p, "img": None, "meta": None,
+                        {"code": c, "path": p, "parts": parts,
+                         "img": None, "meta": None,
                          "photo": None, "tile": None}
-                        for c, p in vids
+                        for c, p, parts in vids
                     ]
                     self._apply_filter()
                     self.status_var.set(
                         f"Found {len(vids)} videos — fetching covers…")
+                    self._dl_latest.clear()
+                    self._dl_samples.clear()
+                    self.speed_var.set("")
+                    self._show_loading()
                 elif kind == "cover":
                     _, _, code, path, meta, img = msg
                     entry = next((e for e in self.entries
@@ -681,6 +1229,7 @@ class JavThumbsApp(tk.Tk):
                         entry["img"], entry["meta"] = img, meta
                         self._hide_dl_progress(entry)
                         self._update_tile(path)
+                        self._loading_cover(code, img)
                         if self.translate_var.get():
                             self._request_translation(entry)
                     if self.filter_var.get().strip():
@@ -690,13 +1239,32 @@ class JavThumbsApp(tk.Tk):
                     for e in self.entries:
                         if e["code"] == code and e.get("tile") is not None:
                             self._show_dl_progress(e, done_b, total_b)
+                    self._dl_latest[code] = done_b
+                    now = time.time()
+                    self._dl_samples.append(
+                        (now, sum(self._dl_latest.values())))
+                    self._dl_samples = [s for s in self._dl_samples
+                                        if now - s[0] < 4]
+                    speed = ""
+                    if len(self._dl_samples) > 1:
+                        (t0, b0), (t1, b1) = (self._dl_samples[0],
+                                              self._dl_samples[-1])
+                        if t1 > t0:
+                            rate = (b1 - b0) / (t1 - t0)
+                            speed = (f"{rate / 1e6:.1f} MB/s" if rate >= 1e6
+                                     else f"{rate / 1e3:.0f} KB/s")
+                    self.speed_var.set(speed)
+                    self._loading_stats(speed, code, done_b, total_b)
                 elif kind == "translated":
-                    _, _, path, text = msg
+                    _, _, path, text, tags_en = msg
                     for e in self.entries:
                         if e["path"] == path:
                             if e["meta"] is None:
                                 e["meta"] = {}
-                            e["meta"]["title_en"] = text
+                            if text:
+                                e["meta"]["title_en"] = text
+                            if tags_en:
+                                e["meta"]["tags_en"] = tags_en
                             if e["code"]:
                                 save_cached_meta(e["code"], e["meta"])
                             break
@@ -715,13 +1283,40 @@ class JavThumbsApp(tk.Tk):
                             f"Fetching covers… {done}/{total}  (last: {last})")
                     else:
                         self.progress.pack_forget()
+                    if self._loading is not None:
+                        self._loading["bar"].configure(maximum=max(total, 1),
+                                                       value=done)
                 elif kind == "tr_ready":
                     self._on_tr_ready(msg[2])
+                elif kind == "qb":
+                    self._apply_qb(msg[2])
+                elif kind == "preview_ready":
+                    w = getattr(self, "_preview_widgets", None)
+                    entry = self._preview_entry
+                    if w is not None and entry is not None:
+                        cv, win, _holder = w
+                        try:
+                            cv.itemconfigure(
+                                win, width=self.card_w - 2,
+                                height=self.card_img_h - 1)
+                            cv.coords(win, 1, 1)
+                            cv.tag_raise(win)
+                            for item in entry.get("qb_items", []):
+                                cv.tag_raise(item)
+                            for item in entry.get("spin", ()):
+                                cv.tag_raise(item)
+                        except tk.TclError:
+                            pass
+                elif kind == "done_refetch":
+                    self.status_var.set(
+                        f"Tag re-fetch from {self._source_snapshot} done.")
                 elif kind == "done":
                     have = sum(1 for e in self.entries if e["img"])
                     self.status_var.set(
                         f"{msg[2]} videos, {have} covers — "
                         f"double-click a thumbnail to play in mpv.")
+                    self.speed_var.set("")
+                    self._hide_loading()
         except queue.Empty:
             pass
         self.after(100, self._drain_queue)
@@ -739,17 +1334,134 @@ class JavThumbsApp(tk.Tk):
             return True
         return any(f in t.lower() for t in meta.get("tags") or [])
 
+    def _debounced_filter(self):
+        if self._filter_job is not None:
+            self.after_cancel(self._filter_job)
+        self._filter_job = self.after(200, self._apply_filter)
+
     def _apply_filter(self):
+        self._filter_job = None
         f = self.filter_var.get().strip().lower()
-        self.filtered = [e for e in self.entries if self._matches(e, f)]
-        self._rebuild_grid()
+        toks = {t.lower() for t in self.selected_tags}
+        completed_only = self.completed_var.get()
+
+        jav_only = self.jav_only_var.get()
+
+        def keep(e):
+            if jav_only and not e["code"]:
+                return False
+            if completed_only and e.get("qb") is not None:
+                return False  # still downloading
+            if toks:
+                tags = {t.lower() for t in display_tags(self, e)}
+                if not toks <= tags:
+                    return False
+            return self._matches(e, f)
+
+        self.filtered = [e for e in self.entries if keep(e)]
+        self._relayout()
+
+    # ---------- tag picker ----------
+    def _open_tag_picker(self):
+        existing = getattr(self, "_tag_popup", None)
+        if existing is not None:
+            try:
+                existing.destroy()
+            except tk.TclError:
+                pass
+            self._tag_popup = None
+            return
+        tags = sorted({t for e in self.entries
+                       for t in display_tags(self, e)},
+                      key=str.lower)
+        tw = tk.Toplevel(self)
+        tw.wm_overrideredirect(True)
+        self._tag_popup = tw
+        outer = tk.Frame(tw, bg=BG_BAR, highlightthickness=1,
+                         highlightbackground=ACCENT)
+        outer.pack()
+        head = tk.Frame(outer, bg=BG_BAR)
+        head.pack(fill=tk.X)
+        tk.Label(head, text="Filter by tags (all must match)", bg=BG_BAR,
+                 fg=FG_DIM, font=("sans-serif", 9)).pack(side=tk.LEFT,
+                                                         padx=10, pady=6)
+        done = tk.Label(head, text="Done", bg=BG_BAR, fg=ACCENT,
+                        cursor="hand2", font=("sans-serif", 9, "bold"))
+        done.pack(side=tk.RIGHT, padx=10)
+        done.bind("<Button-1>", lambda _e: self._open_tag_picker())
+        clear = tk.Label(head, text="Clear", bg=BG_BAR, fg=FG_DIM,
+                         cursor="hand2", font=("sans-serif", 9))
+        clear.pack(side=tk.RIGHT)
+        clear.bind("<Button-1>", lambda _e: self._clear_tags())
+
+        cv = tk.Canvas(outer, bg=BG_BAR, highlightthickness=0,
+                       width=240, height=min(420, 34 + 26 * max(len(tags), 1)))
+        sb = ttk.Scrollbar(outer, orient="vertical", command=cv.yview)
+        cv.configure(yscrollcommand=sb.set)
+        inner = tk.Frame(cv, bg=BG_BAR)
+        cv.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda e: cv.configure(
+            scrollregion=cv.bbox("all")))
+        def _pscroll(d):
+            cv.yview_scroll(d, "units")
+
+        for w in (cv, inner):
+            w.bind("<Button-4>", lambda e: _pscroll(-2))
+            w.bind("<Button-5>", lambda e: _pscroll(2))
+        if not tags:
+            tk.Label(inner, text="(no tags loaded yet)", bg=BG_BAR,
+                     fg=FG_DIM).pack(anchor="w", padx=10, pady=6)
+        tw._tag_vars = []
+        for t in tags:
+            var = tk.BooleanVar(value=t in self.selected_tags)
+            tw._tag_vars.append(var)
+            cb = tk.Checkbutton(inner, text=t, variable=var, bg=BG_BAR,
+                                fg=FG, selectcolor="#22222e",
+                                activebackground=BG_BAR,
+                                activeforeground=FG, anchor="w",
+                                highlightthickness=0,
+                                command=lambda t=t, v=var:
+                                self._toggle_tag(t, v.get()))
+            cb.bind("<Button-4>", lambda e: _pscroll(-2))
+            cb.bind("<Button-5>", lambda e: _pscroll(2))
+            cb.pack(fill=tk.X, padx=10)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        cv.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        tw.wm_geometry(f"+{self.tags_btn.winfo_rootx()}"
+                       f"+{self.tags_btn.winfo_rooty() + self.tags_btn.winfo_height() + 4}")
+
+    def _toggle_tag(self, tag, on):
+        if on:
+            self.selected_tags.add(tag)
+        else:
+            self.selected_tags.discard(tag)
+        self._update_tags_btn()
+        self._apply_filter()
+
+    def _clear_tags(self):
+        self.selected_tags.clear()
+        self._update_tags_btn()
+        self._apply_filter()
+        popup = getattr(self, "_tag_popup", None)
+        if popup is not None:
+            for var in getattr(popup, "_tag_vars", []):
+                var.set(False)
+
+    def _update_tags_btn(self):
+        n = len(self.selected_tags)
+        self.tags_btn.configure(
+            text=f"Tags ({n}) ▾" if n else "Tags ▾")
 
     def _rebuild_grid(self):
-        for w in self.grid_frame.winfo_children():
-            w.destroy()
-        self._thumb_refs.clear()
-        for e in self.filtered:
-            e["tile"] = None
+        """Full rebuild — only when card sizes change (zoom)."""
+        self._stop_video_preview()
+        for e in self.entries:
+            if e.get("tile") is not None:
+                try:
+                    e["tile"].destroy()
+                except tk.TclError:
+                    pass
+                e["tile"] = None
         self._cols = 0
         self._relayout()
 
@@ -759,72 +1471,136 @@ class JavThumbsApp(tk.Tk):
         self.canvas.itemconfigure(self._grid_win, width=e.width)
         self._relayout()
 
+    # ---------- smooth scrolling ----------
+    def set_zoom(self, z):
+        z = min(2.0, max(0.5, round(z, 2)))
+        if z == self.zoom:
+            return
+        self.zoom = z
+        self._update_card_dims()
+        self.zoom_label.configure(text=f"{int(z * 100)}%")
+        self._placeholder = None
+        self._tile_w = self.card_w + 22
+        self._stop_video_preview()
+        # debounce: wheel zooms arrive in bursts, rebuild only once
+        if self._zoom_job is not None:
+            self.after_cancel(self._zoom_job)
+        self._zoom_job = self.after(180, self._apply_zoom)
+
+    def _apply_zoom(self):
+        self._zoom_job = None
+        self._rebuild_grid()
+        settings = load_settings()
+        settings["zoom"] = self.zoom
+        save_settings(settings)
+
+    def _wheel_scroll(self, delta_px):
+        region = self.canvas.bbox("all")
+        if not region:
+            return
+        total = region[3] - region[1]
+        if total <= 0:
+            return
+        first, last = self.canvas.yview()
+        base = self._scroll_target if self._scroll_target is not None else first
+        max_first = max(0.0, 1.0 - (last - first))
+        self._scroll_target = min(max(base + delta_px / total, 0.0), max_first)
+        if self._scroll_job is None:
+            self._scroll_step()
+
+    def _scroll_step(self):
+        if self._scroll_target is None:
+            self._scroll_job = None
+            return
+        first, _last = self.canvas.yview()
+        diff = self._scroll_target - first
+        if abs(diff) < 0.0005:
+            self.canvas.yview_moveto(self._scroll_target)
+            self._scroll_target = None
+            self._scroll_job = None
+            return
+        self.canvas.yview_moveto(first + diff * 0.3)
+        self._scroll_job = self.after(16, self._scroll_step)
+
     def _relayout(self):
-        if not self.filtered:
+        """Incremental layout: re-grid existing cards, build only new ones,
+        hide filtered-out ones. Cheap enough to run per keystroke."""
+        if self._building:
             return
         cols = max(1, self.canvas.winfo_width() // self._tile_w)
-        if cols == self._cols and all(e["tile"] is not None
-                                      for e in self.filtered):
-            return
-        for w in self.grid_frame.winfo_children():
-            w.destroy()
-        self._thumb_refs.clear()
-        for e in self.filtered:
-            e["tile"] = None
-        self._cols = cols
-        for i, e in enumerate(self.filtered):
-            r, c = divmod(i, cols)
-            self._build_tile(e, r, c)
-        # measure the real tile width once so future wraps are exact
-        first = self.filtered[0]["tile"]
-        if first is not None:
-            self.grid_frame.update_idletasks()
-            actual = first.winfo_reqwidth() + 22  # + padx
-            if actual > 0 and actual != self._tile_w:
-                self._tile_w = actual
+        self._building = True
+        try:
+            self._stop_video_preview()
+            shown = set()
+            for i, e in enumerate(self.filtered):
+                r, c = divmod(i, cols)
+                if e.get("tile") is None:
+                    self._build_tile(e, r, c)
+                else:
+                    e["tile"].grid(row=r, column=c)
+                shown.add(id(e))
+            for e in self.entries:
+                if e.get("tile") is not None and id(e) not in shown:
+                    e["tile"].grid_forget()
+            self._cols = cols
+        finally:
+            self._building = False
 
     def _build_tile(self, e, row, col):
-        tile = tk.Frame(self.grid_frame, bg=BG_CARD,
-                        highlightthickness=1,
-                        highlightbackground="#2a2a38",
-                        highlightcolor=ACCENT)
-        tile.grid(row=row, column=col, padx=10, pady=10, sticky="n")
-        pad = tk.Frame(tile, bg=BG_CARD)
-        pad.pack(padx=10, pady=10)
+        cv = tk.Canvas(self.grid_frame, width=self.card_w,
+                       height=self.card_h,
+                       bg=BG, highlightthickness=0, cursor="hand2")
+        cv.grid(row=row, column=col, padx=10, pady=10, sticky="n")
+        card = self._rounded_rect(cv, 1, 1, self.card_w - 1,
+                                  self.card_h - 1, CARD_R,
+                                  fill=BG_CARD, outline="#2a2a38")
+        cover_item = cv.create_image(0, 0, anchor="nw")
 
-        img_label = tk.Label(pad, bg=BG_CARD, cursor="hand2")
-        img_label.pack()
-
+        txt = tk.Frame(cv, bg=BG_CARD)
         code_text = e["code"] or e["path"].stem
-        code_label = tk.Label(pad, text=code_text, bg=BG_CARD, fg=FG,
+        parts = e.get("parts") or []
+        if len(parts) > 1:
+            code_text += f"  ·{len(parts)} parts"
+        if len(code_text) > 34:
+            code_text = code_text[:33] + "…"
+        code_label = tk.Label(txt, text=code_text, bg=BG_CARD, fg=FG,
                               font=("sans-serif", 11, "bold"), anchor="w")
-        code_label.pack(fill=tk.X, pady=(8, 0))
-
-        title_label = tk.Label(pad, text="", bg=BG_CARD, fg=FG_DIM,
+        code_label.pack(fill=tk.X)
+        title_label = tk.Label(txt, text="", bg=BG_CARD, fg=FG_DIM,
                                font=("sans-serif", 9), anchor="nw",
-                               justify="left", wraplength=THUMB_W,
-                               height=2)
-        tags_label = tk.Label(pad, text="", bg=BG_CARD, fg=ACCENT,
+                               justify="left",
+                               wraplength=self.card_w - 24)
+        title_label.pack(fill=tk.X)
+        tags_label = tk.Label(txt, text="", bg=BG_CARD, fg=ACCENT,
                               font=("sans-serif", 8), anchor="w",
-                              justify="left", wraplength=THUMB_W)
+                              justify="left", wraplength=self.card_w - 24,
+                              cursor="hand2")
+        tags_label.pack(fill=tk.X)
+        tags_label.bind("<Button-1>", lambda ev, e=e: self._filter_by_tags(e))
+        cv.create_window(self.card_w // 2, self.card_img_h + 8,
+                         window=txt, anchor="n", width=self.card_w - 24)
 
-        prog_frame = tk.Frame(pad, bg=BG_CARD)
-        prog_bar = tk.Canvas(prog_frame, height=4, bg="#33334a",
-                             highlightthickness=0, width=THUMB_W)
-        prog_bar.pack(fill=tk.X)
-        prog_bar.create_rectangle(0, 0, 0, 4, fill=ACCENT, width=0,
-                                  tags="fill")
-        prog_label = tk.Label(prog_frame, text="", bg=BG_CARD, fg=FG_DIM,
-                              font=("monospace", 8), anchor="e")
-        prog_label.pack(fill=tk.X)
+        # circular download indicator (hidden until a cover downloads)
+        cx, cy, rr = self.card_w - 26, 26, 17
+        spin_bg = cv.create_oval(cx - rr, cy - rr, cx + rr, cy + rr,
+                                 fill="#101016", outline="#33334a",
+                                 state="hidden")
+        spin_arc = cv.create_arc(cx - rr + 4, cy - rr + 4,
+                                 cx + rr - 4, cy + rr - 4,
+                                 start=90, extent=0, style="arc",
+                                 outline="#ffffff", width=3,
+                                 state="hidden")
+        spin_txt = cv.create_text(cx, cy, text="", fill="white",
+                                  font=("sans-serif", 8, "bold"),
+                                  state="hidden")
 
-        widgets = [tile, pad, img_label, code_label, title_label, tags_label]
-        e.update(tile=tile, img_label=img_label, code_label=code_label,
-                 title_label=title_label, tags_label=tags_label,
-                 prog_frame=prog_frame, prog_bar=prog_bar,
-                 prog_label=prog_label)
+        e.update(tile=cv, card=card, cover_item=cover_item,
+                 txt_frame=txt, code_label=code_label,
+                 title_label=title_label, card_h_px=None,
+                 tags_label=tags_label, qb_items=[],
+                 spin=(spin_bg, spin_arc, spin_txt))
 
-        for w in widgets:
+        for w in (cv, txt, code_label, title_label, tags_label):
             w.bind("<Double-Button-1>", lambda ev, p=e["path"]: self.play(p))
             w.bind("<Button-3>", lambda ev, p=e["path"]: self.play(p))
             w.bind("<Enter>", lambda ev, e=e: self._hover(e, True))
@@ -832,26 +1608,234 @@ class JavThumbsApp(tk.Tk):
 
         self._render_cover(e)
         self._render_meta(e)
+        self._render_qb(e)
         self._toggle_details(e)
+        self._fit_card(e)
+
+    @staticmethod
+    def _rr_points(x1, y1, x2, y2, r):
+        return [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+                x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+                x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+
+    def _rounded_rect(self, cv, x1, y1, x2, y2, r, **kw):
+        return cv.create_polygon(self._rr_points(x1, y1, x2, y2, r),
+                                 smooth=True, splinesteps=24, **kw)
+
+    def _fit_card(self, e):
+        """Schedule a card resize; coalesced so bursts of cover/meta
+        updates cause a single geometry pass instead of one per card."""
+        e["fit_pending"] = True
+        if not self._fit_scheduled:
+            self._fit_scheduled = True
+            self.after_idle(self._fit_pending_cards)
+
+    def _fit_pending_cards(self):
+        self._fit_scheduled = False
+        pending = [e for e in self.entries if e.pop("fit_pending", False)]
+        if not pending:
+            return
+        try:
+            self.grid_frame.update_idletasks()
+        except tk.TclError:
+            return
+        for e in pending:
+            cv = e.get("tile")
+            if cv is None or "txt_frame" not in e:
+                continue
+            try:
+                req = e["txt_frame"].winfo_reqheight()
+                h = max(self.card_img_h + CARD_TEXT_H,
+                        self.card_img_h + 14 + req + 10)
+                if cv.winfo_height() == h or e.get("card_h_px") == h:
+                    continue
+                e["card_h_px"] = h
+                cv.configure(height=h)
+                cv.coords(e["card"],
+                          *self._rr_points(1, 1, self.card_w - 1, h - 1,
+                                           CARD_R))
+            except tk.TclError:
+                continue
 
     def _hover(self, e, on):
-        bg = BG_CARD_HOVER if on else BG_CARD
-        for w in (e["tile"], e["img_label"], e["code_label"],
-                  e["title_label"], e["tags_label"], e["prog_frame"],
-                  e["prog_label"]):
-            try:
-                w.configure(bg=bg)
-            except tk.TclError:
-                pass
-        e["tile"].configure(highlightbackground=ACCENT if on else "#2a2a38")
-        # the inner padding frame is the only Frame child of the tile
-        for child in e["tile"].winfo_children():
-            try:
-                child.configure(bg=bg)
-            except tk.TclError:
-                pass
+        cv = e.get("tile")
+        if cv is None:
+            return
+        try:
+            cv.itemconfigure(e["card"],
+                             outline=ACCENT if on else "#2a2a38")
+        except tk.TclError:
+            pass
         if on:
             self.status_var.set(f"Double-click to play: {e['path'].name}")
+            self._tip_job = self.after(
+                500, lambda: self._start_video_preview(e))
+        else:
+            # ignore Leave events caused by the pointer moving onto a
+            # child of this card (e.g. the embedded video preview)
+            w = self.winfo_containing(self.winfo_pointerx(),
+                                      self.winfo_pointery())
+            while w is not None:
+                if w is cv:
+                    return
+                w = getattr(w, "master", None)
+            if self._tip_job is not None:
+                self.after_cancel(self._tip_job)
+                self._tip_job = None
+            self._stop_video_preview()
+
+    # ---------- hover preview (video embedded in the card) ----------
+    def _start_video_preview(self, e):
+        """Play the video muted inside the card's cover area via
+        mpv --wid (no separate window), seeking to a new scene every
+        few seconds over mpv's IPC socket."""
+        if (getattr(self, "_preview_entry", None) is e
+                and self._preview_proc is not None
+                and self._preview_proc.poll() is None):
+            return  # already previewing this card
+        if e.get("qb") is not None:
+            return  # still downloading — no preview
+        self._stop_video_preview()
+        cv = e.get("tile")
+        if cv is None:
+            return
+        path = e["path"]
+        if path.is_dir():
+            vids = [p for p in path.rglob("*")
+                    if p.suffix.lower() in VIDEO_EXTS]
+            path = vids[0] if vids else None
+        if path is None or not path.is_file():
+            return
+        try:
+            if path.stat().st_size < 100_000:
+                return
+        except OSError:
+            return
+        holder = tk.Frame(cv, bg="black")
+        # start as a tiny dot; expanded to full size once mpv reports
+        # actual playback, so the cover stays visible during load
+        win = cv.create_window(0, 0, anchor="nw", window=holder,
+                               width=2, height=2)
+        holder.update_idletasks()
+        wid = holder.winfo_id()  # must be read on the main thread
+        # the holder covers the card: forward hover/click events so the
+        # preview stops when the pointer actually leaves the card
+        holder.bind("<Leave>", lambda ev, e=e: self._hover(e, False))
+        holder.bind("<Enter>", lambda ev, e=e: self._hover(e, True))
+        holder.bind("<Double-Button-1>",
+                    lambda ev, p=e["path"]: self.play(p))
+        holder.bind("<Button-3>", lambda ev, p=e["path"]: self.play(p))
+        self._preview_widgets = (cv, win, holder)
+        self._preview_entry = e
+        sock_path = f"/tmp/javthumbs-mpv-{os.getpid()}.sock"
+        try:
+            os.unlink(sock_path)
+        except OSError:
+            pass
+        stop = threading.Event()
+        self._preview_stop = stop
+        gen = self._scan_gen
+
+        def run():
+            try:
+                p = subprocess.Popen(
+                    ["mpv", "--mute=yes", "--really-quiet",
+                     "--no-input-default-bindings", "--no-osc",
+                     "--loop=inf",
+                     f"--input-ipc-server={sock_path}",
+                     f"--wid={wid}",
+                     "--start=4%", str(path)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except FileNotFoundError:
+                return
+            self._preview_proc = p
+            # wait for the IPC socket to appear
+            t0 = time.time()
+            while (not os.path.exists(sock_path) and p.poll() is None
+                   and time.time() - t0 < 5):
+                time.sleep(0.05)
+            positions = [25, 50, 75, 90, 4]
+            i = 0
+            import socket as sk
+
+            def ipc(cmd):
+                s = sk.socket(sk.AF_UNIX, sk.SOCK_STREAM)
+                s.settimeout(1)
+                s.connect(sock_path)
+                s.sendall(json.dumps({"command": cmd}).encode() + b"\n")
+                try:
+                    return s.recv(4096)
+                finally:
+                    s.close()
+
+            # wait until mpv reports a playback position (= first frame
+            # rendered), then reveal the video over the cover
+            t0 = time.time()
+            while (p.poll() is None and not stop.is_set()
+                   and time.time() - t0 < 8):
+                try:
+                    reply = ipc(["get_property", "time-pos"])
+                    if b'"error":"success"' in reply \
+                            and b'"data":null' not in reply:
+                        self._queue.put(("preview_ready", gen, None))
+                        break
+                except OSError:
+                    pass
+                time.sleep(0.15)
+
+            while p.poll() is None and not stop.wait(3.0):
+                try:
+                    ipc(["seek", positions[i % len(positions)],
+                         "absolute-percent"])
+                except OSError:
+                    pass
+                i += 1
+            if p.poll() is None:
+                try:
+                    p.terminate()
+                    p.wait(timeout=2)
+                except Exception:
+                    pass
+            try:
+                os.unlink(sock_path)
+            except OSError:
+                pass
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _stop_video_preview(self):
+        stop = getattr(self, "_preview_stop", None)
+        if stop is not None:
+            stop.set()
+            self._preview_stop = None
+        p = getattr(self, "_preview_proc", None)
+        if p is not None and p.poll() is None:
+            try:
+                p.terminate()
+                p.wait(timeout=2)
+            except Exception:
+                pass
+        self._preview_proc = None
+        self._preview_entry = None
+        w = getattr(self, "_preview_widgets", None)
+        if w is not None:
+            cv, win, holder = w
+            try:
+                cv.delete(win)
+            except tk.TclError:
+                pass
+            try:
+                holder.destroy()
+            except tk.TclError:
+                pass
+            self._preview_widgets = None
+
+    def _filter_by_tags(self, e):
+        tags = display_tags(self, e)
+        if tags:
+            self.selected_tags = set(tags)
+            self._update_tags_btn()
+            self._apply_filter()
 
     def _toggle_details(self, entry=None):
         show = self.details_var.get()
@@ -865,23 +1849,35 @@ class JavThumbsApp(tk.Tk):
             else:
                 e["title_label"].pack_forget()
                 e["tags_label"].pack_forget()
+            self._fit_card(e)
 
     def _show_dl_progress(self, e, done, total):
-        if e.get("prog_frame") is None:
+        cv = e.get("tile")
+        if cv is None or "spin" not in e:
             return
-        if not e["prog_frame"].winfo_ismapped():
-            e["prog_frame"].pack(fill=tk.X, pady=(6, 0))
         frac = done / total if total else 0
-        e["prog_bar"].coords("fill", 0, 0, max(2, frac * THUMB_W), 4)
-        if total:
-            e["prog_label"].configure(
-                text=f"{done / 1e6:.2f}MB/{total / 1e6:.2f}MB")
-        else:
-            e["prog_label"].configure(text=f"{done / 1e6:.2f}MB")
+        bg, arc, txt = e["spin"]
+        try:
+            cv.itemconfigure(bg, state="normal")
+            cv.itemconfigure(arc, state="normal",
+                             extent=-max(2, frac * 359.9))
+            cv.itemconfigure(txt, state="normal",
+                             text=f"{frac * 100:.0f}%")
+            cv.tag_raise(bg)
+            cv.tag_raise(arc)
+            cv.tag_raise(txt)
+        except tk.TclError:
+            pass
 
     def _hide_dl_progress(self, e):
-        if e.get("prog_frame") is not None:
-            e["prog_frame"].pack_forget()
+        cv = e.get("tile")
+        if cv is None or "spin" not in e:
+            return
+        try:
+            for item in e["spin"]:
+                cv.itemconfigure(item, state="hidden")
+        except tk.TclError:
+            pass
 
     def _render_meta(self, e):
         if e.get("title_label") is None:
@@ -891,38 +1887,63 @@ class JavThumbsApp(tk.Tk):
         if self.translate_var.get() and meta.get("title_en"):
             title = meta["title_en"]
         e["title_label"].configure(text=title)
-        tags = meta.get("tags") or []
+        tags = display_tags(self, e)
         e["tags_label"].configure(
-            text=" · ".join(tags[:5]) if tags else "")
+            text=" · ".join(tags) if tags else "")
+        self._fit_card(e)
+
+    @staticmethod
+    def _round_top_corners(img):
+        """Round only the top corners (image sits flush at the card top)."""
+        mask = Image.new("L", img.size, 0)
+        d = ImageDraw.Draw(mask)
+        d.rounded_rectangle([0, 0, img.width - 1, img.height - 1],
+                            radius=CARD_R, fill=255)
+        d.rectangle([0, img.height // 2, img.width, img.height], fill=255)
+        out = img.convert("RGBA")
+        out.putalpha(mask)
+        return out
 
     def _placeholder_photo(self):
-        global PLACEHOLDER
-        if PLACEHOLDER is None:
-            img = Image.new("RGB", (THUMB_W, THUMB_H), (32, 32, 42))
+        if self._placeholder is None:
+            img = Image.new("RGB", (self.card_w, self.card_img_h),
+                            (32, 32, 42))
             d = ImageDraw.Draw(img)
-            d.text((THUMB_W // 2, THUMB_H // 2), "no cover", fill=(110, 110, 130),
-                   anchor="mm")
-            PLACEHOLDER = ImageTk.PhotoImage(img)
-        return PLACEHOLDER
+            d.text((self.card_w // 2, self.card_img_h // 2), "no cover",
+                   fill=(110, 110, 130), anchor="mm")
+            self._placeholder = ImageTk.PhotoImage(
+                self._round_top_corners(img))
+        return self._placeholder
 
     def _render_cover(self, e):
-        if e.get("img_label") is None:
+        if e.get("tile") is None or "cover_item" not in e:
             return
-        if e["img"]:
+        photo = None
+        if (e.get("photo") is not None and e.get("photo_zoom") == self.zoom
+                and e.get("photo_src") == "img"):
+            photo = e["photo"]  # reuse: avoids re-decoding every JPEG
+        elif e["img"]:
             try:
                 img = Image.open(io.BytesIO(e["img"])).convert("RGB")
-                img.thumbnail((THUMB_W, THUMB_H))
-                frame = Image.new("RGB", (THUMB_W, THUMB_H), (24, 24, 32))
-                frame.paste(img, ((THUMB_W - img.width) // 2,
-                                  (THUMB_H - img.height) // 2))
-                photo = ImageTk.PhotoImage(frame)
-                e["photo"] = photo
-                self._thumb_refs.append(photo)
-                e["img_label"].configure(image=photo)
-                return
+                img.thumbnail((self.card_w, self.card_img_h))
+                frame = Image.new("RGB", (self.card_w, self.card_img_h),
+                                  (31, 31, 40))
+                frame.paste(img, ((self.card_w - img.width) // 2,
+                                  (self.card_img_h - img.height) // 2))
+                photo = ImageTk.PhotoImage(self._round_top_corners(frame))
+                e["photo_src"] = "img"
             except Exception:
-                pass
-        e["img_label"].configure(image=self._placeholder_photo())
+                photo = None
+        if photo is None:
+            photo = self._placeholder_photo()
+            e["photo_src"] = "placeholder"
+        e["photo"] = photo
+        e["photo_zoom"] = self.zoom
+        self._thumb_refs.append(photo)
+        try:
+            e["tile"].itemconfigure(e["cover_item"], image=photo)
+        except tk.TclError:
+            pass
 
     def _update_tile(self, path):
         for e in self.filtered:
@@ -933,9 +1954,26 @@ class JavThumbsApp(tk.Tk):
 
     # ---------- playback ----------
     def play(self, path: Path):
-        self.status_var.set(f"Playing: {path.name}")
+        if path.is_dir():  # ghost card for a folder torrent
+            vids = [p for p in path.rglob("*")
+                    if p.suffix.lower() in VIDEO_EXTS
+                    or p.suffix.lower() == ".!qb"]
+            if not vids:
+                self.status_var.set(f"Nothing playable in {path.name} yet")
+                return
+            path = vids[0]
+        e = next((x for x in self.entries if x["path"] == path), None)
+        parts = [p for p in (e or {}).get("parts", [path])
+                 if p.suffix.lower() != ".!qb" or p.exists()]
+        if not parts:
+            parts = [path]
+        if len(parts) > 1:
+            self.status_var.set(
+                f"Playing: {path.name} (+{len(parts) - 1} more part(s))")
+        else:
+            self.status_var.set(f"Playing: {path.name}")
         try:
-            subprocess.Popen(["mpv", str(path)],
+            subprocess.Popen(["mpv", *[str(p) for p in parts]],
                              stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL)
         except FileNotFoundError:
