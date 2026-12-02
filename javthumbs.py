@@ -972,13 +972,10 @@ class JavThumbsApp(tk.Tk):
         # fixed-size stage so the layout never shifts between covers
         cw = max(self.canvas.winfo_width(), 700)
         ch = max(self.canvas.winfo_height(), 500)
-        box_w, box_h = int(cw * 0.55), int(ch * 0.58)
-        stage = tk.Frame(inner, bg="#101016", width=box_w, height=box_h)
-        stage.pack_propagate(False)
-        stage.pack()
-        img_label = tk.Label(stage, bg="#101016", bd=0,
-                             highlightthickness=0)
-        img_label.place(relx=0.5, rely=0.5, anchor="center")
+        box_w, box_h = int(cw * 0.72), int(ch * 0.58)
+        flow = tk.Canvas(inner, width=box_w, height=box_h, bg=BG,
+                         highlightthickness=0, bd=0)
+        flow.pack()
         code_label = tk.Label(inner, text="Fetching covers…", bg=BG, fg=FG,
                               font=("sans-serif", 15, "bold"))
         code_label.pack(pady=(16, 6))
@@ -995,11 +992,12 @@ class JavThumbsApp(tk.Tk):
                                       width=4)
         skip = self._flat_button(inner, "✕  Skip", self._dismiss_loading)
         skip.pack(pady=(14, 0))
-        self._loading = {"frame": f, "img": img_label, "code": code_label,
-                         "stats": stats_label, "bar": bar, "photo": None,
-                         "box": (box_w, box_h),
+        self._loading = {"frame": f, "flow": flow, "code": code_label,
+                         "stats": stats_label, "bar": bar,
+                         "box": (box_w, box_h), "items": [],
                          "spin_cv": spin_cv, "spin_arc": spin_arc,
-                         "spin_angle": 0, "spin_job": None}
+                         "spin_angle": 0, "spin_job": None,
+                         "flow_job": None}
         self._spin_step()
 
     def _spin_step(self):
@@ -1031,25 +1029,92 @@ class JavThumbsApp(tk.Tk):
                 pass
             self._loading = None
 
+    @staticmethod
+    def _fit_photo(im, max_w, max_h):
+        s = min(max_w / im.width, max_h / im.height)
+        out = im.resize((max(1, int(im.width * s)),
+                         max(1, int(im.height * s))), Image.LANCZOS)
+        return ImageTk.PhotoImage(out)
+
     def _loading_cover(self, code, img):
-        if self._loading is None or not img:
+        ld = self._loading
+        if ld is None or not img:
             return
         try:
-            im = Image.open(io.BytesIO(img)).convert("RGB")
-            bw, bh = self._loading["box"]
-            # cover-style: scale to fill the fixed stage, crop overflow
-            s = max(bw / im.width, bh / im.height)
-            im = im.resize((int(im.width * s + 0.5), int(im.height * s + 0.5)),
-                           Image.LANCZOS)
-            x = (im.width - bw) // 2
-            y = (im.height - bh) // 2
-            im = im.crop((x, y, x + bw, y + bh))
-            photo = ImageTk.PhotoImage(im)
-            self._loading["photo"] = photo
-            self._loading["img"].configure(image=photo)
-            self._loading["code"].configure(text=code or "")
+            im = Image.open(io.BytesIO(img))
+            im.draft("RGB", (1100, 1100))
+            im = im.convert("RGB")
         except Exception:
-            pass
+            return
+        bw, bh = ld["box"]
+        sizes = {"L": self._fit_photo(im, int(bw * 0.42), int(bh * 0.96)),
+                 "M": self._fit_photo(im, int(bw * 0.28), int(bh * 0.72)),
+                 "S": self._fit_photo(im, int(bw * 0.20), int(bh * 0.55))}
+        flow = ld["flow"]
+        # new cover enters from the right edge
+        item = flow.create_image(bw + 250, bh // 2,
+                                 image=sizes["M"])
+        ld["items"].append({"item": item, "x": float(bw + 250),
+                            "tx": 0.0, "photos": sizes})
+        del ld["items"][:-5]
+        ld["code"].configure(text=code or "")
+        self._flow_targets()
+        if ld.get("flow_job") is None:
+            ld["flow_job"] = self.after(16, self._flow_step)
+
+    def _flow_targets(self):
+        ld = self._loading
+        if ld is None:
+            return
+        bw, bh = ld["box"]
+        slots = [(bw * 0.60, "L"), (bw * 0.26, "M"), (bw * 0.08, "S"),
+                 (bw * -0.05, "S"), (bw * -0.15, "S")]
+        items = ld["items"]
+        for rank, entry in enumerate(reversed(items)):
+            if rank >= len(slots):
+                try:
+                    ld["flow"].delete(entry["item"])
+                except tk.TclError:
+                    pass
+                entry["dead"] = True
+                continue
+            x, size = slots[rank]
+            entry["tx"] = x
+            try:
+                ld["flow"].itemconfigure(entry["item"],
+                                         image=entry["photos"][size])
+                ld["flow"].tag_raise(entry["item"])
+            except tk.TclError:
+                entry["dead"] = True
+        ld["items"] = [e for e in items if not e.get("dead")]
+        # raise in slot order so the newest is on top
+        for entry in items:
+            if not entry.get("dead"):
+                try:
+                    ld["flow"].tag_raise(entry["item"])
+                except tk.TclError:
+                    pass
+
+    def _flow_step(self):
+        ld = self._loading
+        if ld is None:
+            return
+        ld["flow_job"] = None
+        moving = False
+        for entry in ld["items"]:
+            diff = entry["tx"] - entry["x"]
+            if abs(diff) > 0.8:
+                entry["x"] += diff * 0.22
+                moving = True
+            else:
+                entry["x"] = entry["tx"]
+            try:
+                ld["flow"].coords(entry["item"], entry["x"],
+                                  ld["box"][1] // 2)
+            except tk.TclError:
+                pass
+        if moving:
+            ld["flow_job"] = self.after(16, self._flow_step)
 
     def _loading_stats(self, speed, code, done_b, total_b):
         if self._loading is None:
