@@ -192,24 +192,45 @@ def scan_folder(root: Path):
 
 # ------------------------------------------------------------------- network
 
-_javdb_lock = threading.Lock()
-_javdb_blocked_until = 0.0  # epoch; javdb rate-limits aggressively (403)
+_route_lock = threading.Lock()
+_route_state = {}  # route name -> epoch until which it is considered bad
 
 
-def _note_javdb_blocked():
-    global _javdb_blocked_until
-    with _javdb_lock:
-        _javdb_blocked_until = time.time() + 300
+def _route_ok(name) -> bool:
+    with _route_lock:
+        return time.time() >= _route_state.get(name, 0)
 
 
-def _javdb_blocked() -> bool:
-    with _javdb_lock:
-        return time.time() < _javdb_blocked_until
+def _route_fail(name, cooldown=60):
+    with _route_lock:
+        _route_state[name] = time.time() + cooldown
+
+
+def _route_success(name):
+    with _route_lock:
+        _route_state.pop(name, None)
 
 
 def _get(url, extra_headers=None, **kw):
     headers = {**HEADERS, **(extra_headers or {})}
     return requests.get(url, headers=headers, timeout=(5, 20), **kw)
+
+
+def _jina_get(url, timeout=(5, 40)):
+    """Fetch via the r.jina.ai reader proxy.
+
+    Uses the optional "jina_api_key" from cache/settings.json — anonymous
+    access is heavily rate-limited, a free key makes this route reliable.
+    """
+    headers = {}
+    try:
+        key = load_settings().get("jina_api_key")
+    except Exception:
+        key = None
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    return requests.get(f"https://r.jina.ai/{url}", headers=headers,
+                        timeout=timeout)
 
 
 def _get_cover_image(url: str, progress=None) -> bytes | None:
@@ -237,45 +258,72 @@ def _get_cover_image(url: str, progress=None) -> bytes | None:
         return None
 
 
-def _search_direct(code):
-    """Return (movie_url, cover_url) from javdb search HTML, or None."""
-    if _javdb_blocked():
-        return None
-    try:
-        r = _get("https://javdb.com/search", params={"q": code, "f": "all"})
-    except Exception:
-        return None
-    if r.status_code == 403:
-        _note_javdb_blocked()
-        return None
-    if r.status_code != 200:
-        return None
-    m = re.search(r'<div class="item">.*?<a href="(/v/[^"]+)".*?'
-                  r'<img[^>]+src="([^"]+)"', r.text, re.S)
-    if not m:
-        return None
-    return "https://javdb.com" + m.group(1), m.group(2)
+def _search_javdb(code, note=None):
+    """Return (movie_url, cover_url) from javdb, automatically failing
+    over between the direct route and the r.jina.ai reader proxy.
 
-
-def _search_proxy(code):
-    """Same as _search_direct but through the r.jina.ai reader proxy.
-
-    Used when javdb itself has rate-limited us; cover images live on
-    jdbstatic.com which is not rate-limited.
+    Whichever route last worked is tried first; a failing route is
+    benched for a cooldown and re-probed afterwards, so we always ride
+    the route that currently works.
     """
-    try:
-        r = requests.get(
-            f"https://r.jina.ai/https://javdb.com/search?q={code}&f=all",
-            timeout=(5, 40))
-    except Exception:
-        return None
-    if r.status_code != 200:
-        return None
-    mv = re.search(r"\((https://javdb\.com/v/[^)\s]+)", r.text)
-    cv = re.search(r"https://c\d\.jdbstatic\.com/covers/[^\s\)\"']+", r.text)
-    if not mv and not cv:
-        return None
-    return (mv.group(1) if mv else None, cv.group(0) if cv else None)
+
+    def say(text, url=None):
+        if note:
+            note(text, url)
+
+    def via_direct():
+        r = _get("https://javdb.com/search", params={"q": code, "f": "all"})
+        if r.status_code in (403, 429):
+            _route_fail("javdb-direct", 300)
+            return "fail"
+        if r.status_code != 200:
+            _route_fail("javdb-direct", 60)
+            return "fail"
+        _route_success("javdb-direct")
+        m = re.search(r'<div class="item">.*?<a href="(/v/[^"]+)".*?'
+                      r'<img[^>]+src="([^"]+)"', r.text, re.S)
+        if not m:
+            return "empty"  # genuine no-results
+        return ("https://javdb.com" + m.group(1), m.group(2))
+
+    def via_jina():
+        r = _jina_get(f"https://javdb.com/search?q={code}&f=all")
+        if r.status_code in (401, 403):
+            _route_fail("javdb-jina", 600)  # needs an API key
+            return "fail"
+        if r.status_code == 429:
+            _route_fail("javdb-jina", 60)
+            return "fail"
+        if r.status_code != 200:
+            _route_fail("javdb-jina", 60)
+            return "fail"
+        _route_success("javdb-jina")
+        mv = re.search(r"\((https://javdb\.com/v/[^)\s]+)", r.text)
+        cv = re.search(
+            r"https://c\d\.jdbstatic\.com/covers/[^\s\)\"']+", r.text)
+        if not mv and not cv:
+            return "empty"
+        return (mv.group(1) if mv else None, cv.group(0) if cv else None)
+
+    routes = {"javdb-direct": via_direct, "javdb-jina": via_jina}
+    order = [n for n in ("javdb-direct", "javdb-jina") if _route_ok(n)]
+    if not order:  # both benched — probe direct again
+        order = ["javdb-direct", "javdb-jina"]
+    for name in order:
+        if name == "javdb-jina":
+            say("JavDB rate-limited — searching via proxy…",
+                f"https://r.jina.ai/https://javdb.com/search?q={code}")
+        try:
+            result = routes[name]()
+        except Exception:
+            _route_fail(name, 60)
+            continue
+        if result == "fail":
+            continue
+        if result == "empty":
+            return None
+        return result
+    return None
 
 
 def _meta_from_markdown(text, code):
@@ -292,17 +340,19 @@ def _meta_from_markdown(text, code):
 
 
 def _meta_direct(movie_url):
-    if _javdb_blocked():
+    if not _route_ok("javdb-direct"):
         return None
     try:
         r = _get(movie_url)
     except Exception:
+        _route_fail("javdb-direct", 60)
         return None
-    if r.status_code == 403:
-        _note_javdb_blocked()
+    if r.status_code in (403, 429):
+        _route_fail("javdb-direct", 300)
         return None
     if r.status_code != 200:
         return None
+    _route_success("javdb-direct")
     title = None
     m = re.search(r'<h2 class="title[^"]*">(.*?)</h2>', r.text, re.S)
     if m:
@@ -318,12 +368,17 @@ def _meta_direct(movie_url):
 
 
 def _meta_proxy(movie_url):
+    if not _route_ok("javdb-jina"):
+        return None
     try:
-        r = requests.get(f"https://r.jina.ai/{movie_url}", timeout=(5, 40))
+        r = _jina_get(movie_url)
     except Exception:
+        _route_fail("javdb-jina", 60)
         return None
     if r.status_code != 200:
+        _route_fail("javdb-jina", 60)
         return None
+    _route_success("javdb-jina")
     return _meta_from_markdown(r.text, "")
 
 
@@ -357,9 +412,8 @@ def _meta_fc2(code):
     if not m:
         return None
     try:
-        r = requests.get(
-            "https://r.jina.ai/https://adult.contents.fc2.com"
-            f"/article/{m.group(1)}/", timeout=(5, 40))
+        r = _jina_get("https://adult.contents.fc2.com"
+                      f"/article/{m.group(1)}/")
     except Exception:
         return None
     if r.status_code != 200:
@@ -430,18 +484,10 @@ def fetch_all(code: str, progress=None, source="Auto", stage=None,
         return None, None
     movie_url = cover_url = None
     img = None
-    for attempt in range(2):
-        note("searching JavDB…" if attempt == 0 else "retrying search…",
-             f"https://javdb.com/search?q={code}")
-        search = _search_direct(code)
-        if not search:
-            note("JavDB rate-limited — searching via proxy…",
-                 f"https://r.jina.ai/https://javdb.com/search?q={code}")
-            search = _search_proxy(code)
-        if search:
-            movie_url, cover_url = search
-            break
-        time.sleep(2)
+    note("searching JavDB…", f"https://javdb.com/search?q={code}")
+    search = _search_javdb(code, note)
+    if search:
+        movie_url, cover_url = search
     if need_cover and cover_url:
         note("downloading cover…", cover_url)
         img = _get_cover_image(cover_url, progress)
