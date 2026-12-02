@@ -294,13 +294,7 @@ def _search_javdb(code, note=None):
 
     def via_jina():
         r = _jina_get(f"https://javdb.com/search?q={code}&f=all")
-        if r.status_code in (401, 403):
-            _route_fail("javdb-jina", 600)
-            if "AuthenticationRequired" in r.text:
-                say("proxy blocked for this network — needs a free "
-                    "jina_api_key (see README)")
-            return "fail"
-        if r.status_code == 429:
+        if r.status_code in (401, 403, 429):
             _route_fail("javdb-jina", 60)
             return "fail"
         if r.status_code != 200:
