@@ -5,6 +5,14 @@ at a folder and it scans recursively for video files, extracts the JAV code
 from each filename, downloads cover art, titles and tags, and shows everything
 in a thumbnail grid. Double-click a tile to play the video in **mpv**.
 
+## Screenshots
+
+*(cover art heavily blurred)*
+
+![Grid view](screenshots/grid.png)
+
+![Loading screen](screenshots/loading.png)
+
 ## Features
 
 - **Recursive scan** of a chosen folder for video files (`.mp4`, `.mkv`,
