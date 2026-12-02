@@ -22,7 +22,7 @@ import tkinter.font as tkfont
 from tkinter import ttk, filedialog, messagebox
 
 import requests
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageDraw, ImageFont, ImageTk
 
 VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".wmv", ".mov", ".m4v", ".ts", ".flv",
               ".mpg", ".mpeg"}
@@ -50,6 +50,53 @@ BG_BAR = "#0e0e12"
 FG = "#e6e6ee"
 FG_DIM = "#9a9aac"
 ACCENT = "#7aa2f7"
+
+_ring_cache = {}
+_mask_cache = {}
+
+
+def _ring_photo(pct, size=34):
+    """Antialiased circular progress ring (PIL, 4x supersampled)."""
+    key = (round(pct * 100), size)
+    photo = _ring_cache.get(key)
+    if photo is not None:
+        return photo
+    S = 4
+    px = size * S
+    im = Image.new("RGBA", (px, px), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    m = S
+    d.ellipse([m, m, px - m, px - m], fill=(13, 13, 18, 235),
+              outline=(58, 58, 82, 255), width=S)
+    pad = 5 * S
+    d.arc([pad, pad, px - pad, px - pad], start=-90,
+          end=-90 + 360 * max(pct, 0.01), fill=(255, 255, 255, 255),
+          width=3 * S)
+    try:
+        font = ImageFont.truetype("DejaVuSans-Bold.ttf", 11 * S)
+    except OSError:
+        font = ImageFont.load_default()
+    d.text((px / 2, px / 2 + S), f"{round(pct * 100)}", fill="white",
+           font=font, anchor="mm")
+    im = im.resize((size, size), Image.LANCZOS)
+    photo = ImageTk.PhotoImage(im)
+    if len(_ring_cache) > 512:
+        _ring_cache.clear()
+    _ring_cache[key] = photo
+    return photo
+
+
+def _rounded_mask(w, h, r):
+    key = (w, h, r)
+    mask = _mask_cache.get(key)
+    if mask is None:
+        mask = Image.new("L", (w, h), 0)
+        d = ImageDraw.Draw(mask)
+        d.rounded_rectangle([0, 0, w - 1, h - 1], radius=r, fill=255)
+        d.rectangle([0, h // 2, w, h], fill=255)
+        _mask_cache[key] = mask
+    return mask
+
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) "
@@ -362,19 +409,33 @@ def _meta_javgg(code):
 META_SOURCES = ["Auto", "JavDB", "FC2 Official", "JavGG"]
 
 
-def fetch_all(code: str, progress=None, source="Auto"):
-    """Fetch (meta_dict_or_None, cover_bytes_or_None) for a JAV code."""
+def fetch_all(code: str, progress=None, source="Auto", stage=None):
+    """Fetch (meta_dict_or_None, cover_bytes_or_None) for a JAV code.
+
+    `stage` is an optional callback receiving short status strings so the
+    UI can show which part of the request pipeline is running.
+    """
+    def note(text):
+        if stage:
+            stage(text)
+
     movie_url = cover_url = None
     img = None
     for attempt in range(2):
-        search = _search_direct(code) or _search_proxy(code)
+        note("searching JavDB…" if attempt == 0 else "retrying search…")
+        search = _search_direct(code)
+        if not search:
+            note("JavDB rate-limited — searching via proxy…")
+            search = _search_proxy(code)
         if search:
             movie_url, cover_url = search
             break
         time.sleep(2)
     if cover_url:
+        note("downloading cover…")
         img = _get_cover_image(cover_url, progress)
     if img is None:
+        note("trying JavBus for cover…")
         img = _fetch_javbus_cover(code)
 
     def javdb_meta():
@@ -395,6 +456,7 @@ def fetch_all(code: str, progress=None, source="Auto"):
     title, tags, title_en = None, [], None
     alt_cover = None
     for name in chain:
+        note(f"fetching title & tags from {name}…")
         try:
             m = getters[name]()
         except Exception:
@@ -417,6 +479,7 @@ def fetch_all(code: str, progress=None, source="Auto"):
         title = title_en
         title_en = None
     if img is None and alt_cover:
+        note("downloading cover (FC2)…")
         img = _get_cover_image(alt_cover, progress)
     meta = None
     if title or tags:
@@ -685,7 +748,7 @@ class JavThumbsApp(tk.Tk):
 
         self.entries = []          # dicts: code, path, img, meta, photo, widgets
         self.filtered = []
-        self._thumb_refs = []
+        self._by_path = {}
         self._queue = queue.Queue()
         self._scan_gen = 0
         self._cols = 0
@@ -795,15 +858,6 @@ class JavThumbsApp(tk.Tk):
                                    activeforeground="#101018")
         src_menu.pack(side=tk.LEFT)
 
-        self._flat_button(top, "−", lambda: self.set_zoom(self.zoom - 0.1)
-                          ).pack(side=tk.LEFT, padx=(18, 0))
-        self.zoom_label = tk.Label(top, text=f"{int(self.zoom * 100)}%",
-                                   bg=BG, fg=FG_DIM,
-                                   font=("sans-serif", 9), width=5)
-        self.zoom_label.pack(side=tk.LEFT)
-        self._flat_button(top, "+", lambda: self.set_zoom(self.zoom + 0.1)
-                          ).pack(side=tk.LEFT)
-
         self.completed_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(top, text="Completed only",
                         variable=self.completed_var,
@@ -872,6 +926,29 @@ class JavThumbsApp(tk.Tk):
         # status bar with progress
         bar = tk.Frame(self, bg=BG_BAR)
         bar.pack(fill=tk.X, side=tk.BOTTOM)
+
+        zoomf = tk.Frame(bar, bg=BG_BAR)
+        zoomf.pack(side=tk.RIGHT, padx=(4, 8))
+
+        def _zbtn(parent, text, cmd):
+            b = tk.Label(parent, text=text, bg="#2a2a38", fg=FG,
+                         padx=8, pady=1, cursor="hand2",
+                         font=("sans-serif", 9))
+            b.bind("<Button-1>", lambda _e: cmd())
+            b.bind("<Enter>", lambda _e: b.configure(bg=ACCENT,
+                                                     fg="#101018"))
+            b.bind("<Leave>", lambda _e: b.configure(bg="#2a2a38", fg=FG))
+            return b
+
+        _zbtn(zoomf, "−", lambda: self.set_zoom(self.zoom - 0.1)
+              ).pack(side=tk.LEFT)
+        self.zoom_label = tk.Label(zoomf, text=f"{int(self.zoom * 100)}%",
+                                   bg=BG_BAR, fg=FG_DIM,
+                                   font=("sans-serif", 9), width=5)
+        self.zoom_label.pack(side=tk.LEFT)
+        _zbtn(zoomf, "+", lambda: self.set_zoom(self.zoom + 0.1)
+              ).pack(side=tk.LEFT)
+
         self.status_var = tk.StringVar(value="Select a folder to begin")
         tk.Label(bar, textvariable=self.status_var, bg=BG_BAR, fg="#8fd48f",
                  anchor="w", font=("sans-serif", 9),
@@ -1034,8 +1111,12 @@ class JavThumbsApp(tk.Tk):
             if not cached:
                 def cb(done_bytes, total_bytes):
                     self._queue.put(("dl", gen, code, done_bytes, total_bytes))
+
+                def st(text):
+                    self._queue.put(("stage", gen, code, text))
+
                 new_meta, new_img = fetch_all(code, cb,
-                                              self._source_snapshot)
+                                              self._source_snapshot, st)
                 if new_meta and meta is None:
                     meta = new_meta
                     save_cached_meta(code, meta)
@@ -1092,6 +1173,7 @@ class JavThumbsApp(tk.Tk):
                  "path": path, "img": None, "meta": None, "photo": None,
                  "tile": None, "qb": t["progress"], "ghost": True}
             self.entries.append(e)
+            self._by_path[path] = e
             added = True
             if e["code"]:
                 threading.Thread(target=self._ghost_fetch,
@@ -1159,18 +1241,9 @@ class JavThumbsApp(tk.Tk):
         if pct is None:
             return
         try:
-            cx, cy, rr = 26, 26, 17
-            bg = cv.create_oval(cx - rr, cy - rr, cx + rr, cy + rr,
-                                fill="#101016", outline="#33334a")
-            arc = cv.create_arc(cx - rr + 4, cy - rr + 4,
-                                cx + rr - 4, cy + rr - 4,
-                                start=90, style="arc",
-                                extent=-max(2, pct * 359.9),
-                                outline="#ffffff", width=3)
-            txt = cv.create_text(cx, cy, text=f"{pct * 100:.0f}",
-                                 fill="white",
-                                 font=("sans-serif", 8, "bold"))
-            e["qb_items"] = [bg, arc, txt]
+            img_id = cv.create_image(9, 9, anchor="nw",
+                                     image=_ring_photo(pct))
+            e["qb_items"] = [img_id]
         except tk.TclError:
             pass
 
@@ -1257,7 +1330,6 @@ class JavThumbsApp(tk.Tk):
                     self._stop_video_preview()
                     for w in self.grid_frame.winfo_children():
                         w.destroy()
-                    self._thumb_refs.clear()
                     self._cols = 0
                     self.entries = [
                         {"code": c, "path": p, "parts": parts,
@@ -1265,6 +1337,7 @@ class JavThumbsApp(tk.Tk):
                          "photo": None, "tile": None}
                         for c, p, parts in vids
                     ]
+                    self._by_path = {e["path"]: e for e in self.entries}
                     self._apply_filter()
                     self.status_var.set(
                         f"Found {len(vids)} videos — fetching covers…")
@@ -1274,8 +1347,7 @@ class JavThumbsApp(tk.Tk):
                     self._show_loading()
                 elif kind == "cover":
                     _, _, code, path, meta, img = msg
-                    entry = next((e for e in self.entries
-                                  if e["path"] == path), None)
+                    entry = self._by_path.get(path)
                     if entry:
                         entry["img"], entry["meta"] = img, meta
                         self._hide_dl_progress(entry)
@@ -1285,6 +1357,13 @@ class JavThumbsApp(tk.Tk):
                             self._request_translation(entry)
                     if self.filter_var.get().strip():
                         self._apply_filter()  # meta may affect matching
+                elif kind == "stage":
+                    _, _, code, text = msg
+                    if self._loading is not None:
+                        speed = self.speed_var.get()
+                        self._loading["stats"].configure(
+                            text=f"{code} — {text}"
+                                 + (f"   {speed}" if speed else ""))
                 elif kind == "dl":
                     _, _, code, done_b, total_b = msg
                     for e in self.entries:
@@ -1308,17 +1387,16 @@ class JavThumbsApp(tk.Tk):
                     self._loading_stats(speed, code, done_b, total_b)
                 elif kind == "translated":
                     _, _, path, text, tags_en = msg
-                    for e in self.entries:
-                        if e["path"] == path:
-                            if e["meta"] is None:
-                                e["meta"] = {}
-                            if text:
-                                e["meta"]["title_en"] = text
-                            if tags_en:
-                                e["meta"]["tags_en"] = tags_en
-                            if e["code"]:
-                                save_cached_meta(e["code"], e["meta"])
-                            break
+                    e = self._by_path.get(path)
+                    if e is not None:
+                        if e["meta"] is None:
+                            e["meta"] = {}
+                        if text:
+                            e["meta"]["title_en"] = text
+                        if tags_en:
+                            e["meta"]["tags_en"] = tags_en
+                        if e["code"]:
+                            save_cached_meta(e["code"], e["meta"])
                     self._update_tile(path)
                 elif kind == "progress":
                     _, _, done, total, last = msg
@@ -1354,8 +1432,8 @@ class JavThumbsApp(tk.Tk):
                             cv.tag_raise(win)
                             for item in entry.get("qb_items", []):
                                 cv.tag_raise(item)
-                            for item in entry.get("spin", ()):
-                                cv.tag_raise(item)
+                            if entry.get("spin") is not None:
+                                cv.tag_raise(entry["spin"])
                         except tk.TclError:
                             pass
                 elif kind == "done_refetch":
@@ -1629,24 +1707,14 @@ class JavThumbsApp(tk.Tk):
                          window=txt, anchor="n", width=self.card_w - 24)
 
         # circular download indicator (hidden until a cover downloads)
-        cx, cy, rr = self.card_w - 26, 26, 17
-        spin_bg = cv.create_oval(cx - rr, cy - rr, cx + rr, cy + rr,
-                                 fill="#101016", outline="#33334a",
-                                 state="hidden")
-        spin_arc = cv.create_arc(cx - rr + 4, cy - rr + 4,
-                                 cx + rr - 4, cy + rr - 4,
-                                 start=90, extent=0, style="arc",
-                                 outline="#ffffff", width=3,
-                                 state="hidden")
-        spin_txt = cv.create_text(cx, cy, text="", fill="white",
-                                  font=("sans-serif", 8, "bold"),
-                                  state="hidden")
+        spin_img = cv.create_image(self.card_w - 43, 9, anchor="nw",
+                                   state="hidden")
 
         e.update(tile=cv, card=card, cover_item=cover_item,
                  txt_frame=txt, code_label=code_label,
                  title_label=title_label, card_h_px=None,
-                 tags_cv=tags_cv, qb_items=[],
-                 spin=(spin_bg, spin_arc, spin_txt))
+                 tags_cv=tags_cv, qb_items=[], spin=spin_img,
+                 dl_last=0.0)
 
         for w in (cv, txt, code_label, title_label, tags_cv):
             w.bind("<Button-1>", lambda ev, e=e: self._schedule_detail(e))
@@ -1905,17 +1973,15 @@ class JavThumbsApp(tk.Tk):
         cv = e.get("tile")
         if cv is None or "spin" not in e:
             return
+        now = time.time()
+        if now - e.get("dl_last", 0.0) < 0.1:  # throttle chunk spam
+            return
+        e["dl_last"] = now
         frac = done / total if total else 0
-        bg, arc, txt = e["spin"]
         try:
-            cv.itemconfigure(bg, state="normal")
-            cv.itemconfigure(arc, state="normal",
-                             extent=-max(2, frac * 359.9))
-            cv.itemconfigure(txt, state="normal",
-                             text=f"{frac * 100:.0f}%")
-            cv.tag_raise(bg)
-            cv.tag_raise(arc)
-            cv.tag_raise(txt)
+            cv.itemconfigure(e["spin"], image=_ring_photo(frac),
+                             state="normal")
+            cv.tag_raise(e["spin"])
         except tk.TclError:
             pass
 
@@ -1924,8 +1990,7 @@ class JavThumbsApp(tk.Tk):
         if cv is None or "spin" not in e:
             return
         try:
-            for item in e["spin"]:
-                cv.itemconfigure(item, state="hidden")
+            cv.itemconfigure(e["spin"], state="hidden")
         except tk.TclError:
             pass
 
@@ -1986,13 +2051,8 @@ class JavThumbsApp(tk.Tk):
     @staticmethod
     def _round_top_corners(img):
         """Round only the top corners (image sits flush at the card top)."""
-        mask = Image.new("L", img.size, 0)
-        d = ImageDraw.Draw(mask)
-        d.rounded_rectangle([0, 0, img.width - 1, img.height - 1],
-                            radius=CARD_R, fill=255)
-        d.rectangle([0, img.height // 2, img.width, img.height], fill=255)
         out = img.convert("RGBA")
-        out.putalpha(mask)
+        out.putalpha(_rounded_mask(img.width, img.height, CARD_R))
         return out
 
     def _placeholder_photo(self):
@@ -2015,7 +2075,9 @@ class JavThumbsApp(tk.Tk):
             photo = e["photo"]  # reuse: avoids re-decoding every JPEG
         elif e["img"]:
             try:
-                img = Image.open(io.BytesIO(e["img"])).convert("RGB")
+                img = Image.open(io.BytesIO(e["img"]))
+                img.draft("RGB", (self.card_w * 2, self.card_img_h * 2))
+                img = img.convert("RGB")
                 img.thumbnail((self.card_w, self.card_img_h))
                 frame = Image.new("RGB", (self.card_w, self.card_img_h),
                                   (31, 31, 40))
@@ -2030,18 +2092,16 @@ class JavThumbsApp(tk.Tk):
             e["photo_src"] = "placeholder"
         e["photo"] = photo
         e["photo_zoom"] = self.zoom
-        self._thumb_refs.append(photo)
         try:
             e["tile"].itemconfigure(e["cover_item"], image=photo)
         except tk.TclError:
             pass
 
     def _update_tile(self, path):
-        for e in self.filtered:
-            if e["path"] == path:
-                self._render_cover(e)
-                self._render_meta(e)
-                break
+        e = self._by_path.get(path)
+        if e is not None and e.get("tile") is not None:
+            self._render_cover(e)
+            self._render_meta(e)
 
     # ---------- detail modal ----------
     def _schedule_detail(self, e):
