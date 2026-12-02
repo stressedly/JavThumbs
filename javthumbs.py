@@ -890,7 +890,8 @@ class JavThumbsApp(tk.Tk):
         stage = tk.Frame(inner, bg="#101016", width=box_w, height=box_h)
         stage.pack_propagate(False)
         stage.pack()
-        img_label = tk.Label(stage, bg="#101016")
+        img_label = tk.Label(stage, bg="#101016", bd=0,
+                             highlightthickness=0)
         img_label.place(relx=0.5, rely=0.5, anchor="center")
         code_label = tk.Label(inner, text="Fetching covers…", bg=BG, fg=FG,
                               font=("sans-serif", 15, "bold"))
