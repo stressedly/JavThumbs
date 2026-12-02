@@ -248,16 +248,20 @@ def _get_cover_image(url: str, progress=None) -> bytes | None:
             return None
         total = int(r.headers.get("Content-Length") or 0)
         chunks, done = [], 0
-        t0, b0, rate = time.time(), 0, 0.0
+        t_start = t0 = time.time()
+        b0, rate = 0, 0.0
         for chunk in r.iter_content(16384):
             chunks.append(chunk)
             done += len(chunk)
             if progress:
                 now = time.time()
-                if now - t0 >= 0.5:
+                if now - t0 >= 0.3:
                     rate = (done - b0) / (now - t0)
                     t0, b0 = now, done
                 progress(done, total, rate)
+        if progress and done:
+            elapsed = max(time.time() - t_start, 0.001)
+            progress(done, total, done / elapsed)  # average for fast grabs
         data = b"".join(chunks)
         return data or None
     except Exception:
@@ -468,7 +472,55 @@ def _meta_javgg(code):
     return {"title": title, "tags": tags}
 
 
-META_SOURCES = ["Auto", "JavDB", "FC2 Official", "JavGG"]
+def _meta_r18(code):
+    """English metadata from the r18.dev JSON API (FANZA catalog)."""
+    m = re.match(r"([A-Za-z]+\d*)-?(\d+)$", code)
+    if not m:
+        return None
+    cid = f"{m.group(1).lower()}{int(m.group(2)):05d}"
+    if not _route_ok("r18"):
+        return None
+    try:
+        r = _get(f"https://r18.dev/videos/vod/movies/detail"
+                 f"/-/id={cid}/json")
+    except Exception:
+        _route_fail("r18", 60)
+        return None
+    if r.status_code == 429:
+        _route_fail("r18", 60)
+        return None
+    if r.status_code != 200:
+        return None  # genuine catalog miss
+    try:
+        j = r.json()
+    except ValueError:
+        _route_fail("r18", 60)
+        return None
+    _route_success("r18")
+    if not j.get("title"):
+        return None
+    meta = {"title": j["title"],
+            "tags": clean_tags([c.get("name", "")
+                                for c in j.get("categories", [])])}
+    actresses = [a.get("name") for a in j.get("actresses", [])
+                 if a.get("name")]
+    if actresses:
+        meta["actresses"] = actresses
+    if j.get("release_date"):
+        meta["date"] = str(j["release_date"])[:10]
+    if j.get("runtime_minutes"):
+        meta["runtime"] = j["runtime_minutes"]
+    maker = (j.get("maker") or {}).get("name")
+    if maker:
+        meta["maker"] = maker
+    cover = ((j.get("images") or {}).get("cover_image") or {}).get("large")
+    if cover:
+        meta["cover"] = cover
+    return meta
+
+
+ENGLISH_TITLE_SOURCES = {"JavGG", "R18"}
+META_SOURCES = ["Auto", "JavDB", "FC2 Official", "R18", "JavGG"]
 
 
 def fetch_all(code: str, progress=None, source="Auto", stage=None,
@@ -507,17 +559,19 @@ def fetch_all(code: str, progress=None, source="Auto", stage=None,
         return _meta_direct(movie_url) or _meta_proxy(movie_url)
 
     getters = {"JavDB": javdb_meta, "FC2 Official": lambda: _meta_fc2(code),
+               "R18": lambda: _meta_r18(code),
                "JavGG": lambda: _meta_javgg(code)}
     if source == "Auto":
         if code.upper().startswith("FC2"):
             chain = ["FC2 Official", "JavDB"]
         else:
-            chain = ["JavDB", "JavGG"]
+            chain = ["JavDB", "R18", "JavGG"]
     else:
         chain = [source] + [s for s in getters
                             if s != source and s != "Auto"]
     title, tags, title_en = None, [], None
     alt_cover = None
+    extras = {}
     meta_urls = {
         "JavDB": movie_url,
         "FC2 Official": ("https://adult.contents.fc2.com/article/"
@@ -537,13 +591,16 @@ def fetch_all(code: str, progress=None, source="Auto", stage=None,
             alt_cover = m["cover"]
         mt = m.get("title")
         if mt:
-            if name == "JavGG":  # javgg titles are English
+            if name in ENGLISH_TITLE_SOURCES:
                 title_en = title_en or mt
             elif not title:
                 title = mt
         if not tags and m.get("tags"):
             tags = m["tags"]
-        if title and tags and title_en:
+        for extra in ("actresses", "date", "runtime", "maker"):
+            if extra not in extras and m.get(extra):
+                extras[extra] = m[extra]
+        if title and tags and title_en and "actresses" in extras:
             break
     if not title:
         title = title_en
@@ -552,10 +609,11 @@ def fetch_all(code: str, progress=None, source="Auto", stage=None,
         note("downloading cover (FC2)…", alt_cover)
         img = _get_cover_image(alt_cover, progress)
     meta = None
-    if title or tags:
+    if title or tags or extras:
         meta = {"title": title, "tags": tags}
         if title_en:
             meta["title_en"] = title_en
+        meta.update(extras)
     return meta, img
 
 
@@ -1427,8 +1485,14 @@ class JavThumbsApp(tk.Tk):
         meta = load_cached_meta(code)
         img = load_cached_cover(code)
         if meta is None or img is None:
+            def cb(done_b, total_b, rate=0.0):
+                self._queue.put(("dl", gen, code, done_b, total_b, rate))
+
+            def st(text, url=None):
+                self._queue.put(("stage", gen, code, text, url))
+
             new_meta, new_img = fetch_all(
-                code, source=self._source_snapshot,
+                code, cb, self._source_snapshot, st,
                 need_cover=img is None, need_meta=meta is None)
             if new_meta and meta is None:
                 meta = new_meta
@@ -1452,9 +1516,16 @@ class JavThumbsApp(tk.Tk):
             f"from {self._source_snapshot}…")
 
         def work(e):
+            def cb(done_b, total_b, rate=0.0):
+                self._queue.put(("dl", gen, e["code"], done_b,
+                                 total_b, rate))
+
+            def st(text, url=None):
+                self._queue.put(("stage", gen, e["code"], text, url))
+
             try:
-                meta, _img = fetch_all(e["code"],
-                                       source=self._source_snapshot)
+                meta, _img = fetch_all(e["code"], cb,
+                                       self._source_snapshot, st)
             except Exception:
                 return
             if meta and clean_tags(meta.get("tags")):
@@ -2493,6 +2564,14 @@ class JavThumbsApp(tk.Tk):
 
         # file info
         rows = []
+        if meta.get("actresses"):
+            rows.append(("Cast", ", ".join(meta["actresses"])))
+        if meta.get("date"):
+            rows.append(("Released", meta["date"]))
+        if meta.get("runtime"):
+            rows.append(("Runtime", f"{meta['runtime']} min"))
+        if meta.get("maker"):
+            rows.append(("Maker", meta["maker"]))
         parts = e.get("parts") or [e["path"]]
         try:
             size = sum(p.stat().st_size for p in parts if p.is_file())
